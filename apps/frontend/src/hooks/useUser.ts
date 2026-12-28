@@ -1,27 +1,47 @@
-import { createClient } from "@supabase/supabase-js";
-import { useEffect, useState } from "react"
+import { useEffect, useState } from "react";
+import type { SupabaseClient } from "@supabase/supabase-js";
 import { useSupabase } from "./useSupabase";
 
+export type UserClaims = NonNullable<
+  Awaited<ReturnType<SupabaseClient["auth"]["getClaims"]>>["data"]
+>["claims"];
+
 export function useUser() {
-    const supabase = useSupabase();
-    const [claims, setClaims] = useState(null)
+  const supabase = useSupabase();
+  const [claims, setClaims] = useState<UserClaims | null>(null);
+  const [loading, setLoading] = useState(true);
 
-    useEffect(() => {
-        supabase.auth.getClaims().then(({ data: { claims } }) => {
-            setClaims(claims)
-        })
+  useEffect(() => {
+    let active = true;
 
-        const {
-            data: { subscription },
-        } = supabase.auth.onAuthStateChange(() => {
-            supabase.auth.getClaims().then(({ data: { claims } }) => {
-                setClaims(claims)
-            })
-        })
-        return () => subscription.unsubscribe()
-    }, [])
+    const syncClaims = async () => {
+      try {
+        const { data, error } = await supabase.auth.getClaims();
+        if (!active) return;
+        setClaims(error ? null : (data?.claims ?? null));
+      } catch {
+        if (active) setClaims(null);
+      } finally {
+        if (active) setLoading(false);
+      }
+    };
 
-    return{
-        claims
-    }
+    void syncClaims();
+
+    const {
+      data: { subscription },
+    } = supabase.auth.onAuthStateChange(() => {
+      void syncClaims();
+    });
+
+    return () => {
+      active = false;
+      subscription.unsubscribe();
+    };
+  }, [supabase]);
+
+  return {
+    claims,
+    loading,
+  };
 }
