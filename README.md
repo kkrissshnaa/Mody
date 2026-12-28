@@ -1,9 +1,11 @@
-<img src="./apps/frontend/src/assets/mody-logo-bg.png" alt="mody logo" width="84" />
-
+<p align="center">
+    <img src="./apps/frontend/src/assets/mody-logo-bg.png" alt="mody logo" width="84" />
+</p>
+<p align="center">
 # mody
 
 Binary prediction market exchange built with React, Vite, Express on Bun, PostgreSQL/Prisma, and Supabase Solana Web3 authentication.
-
+</p>
 ## Screenshots
 
 ### Markets & Orderbook
