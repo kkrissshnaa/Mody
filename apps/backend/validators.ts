@@ -1,8 +1,8 @@
 import {
-  ConversionDirection,
   OrderStatus,
   OrderType,
   PositionType,
+  TransferDirection,
 } from "db";
 import {
   COLLATERAL_PER_SHARE_PAIR,
@@ -175,65 +175,59 @@ export function parseCreateMarketPayload(rawBody: unknown) {
   return { title, description, resolutionDescription };
 }
 
-export function parseAdminCreditPayload(rawBody: unknown) {
+export const ONLY_USDT_ERROR =
+  "Only USDT is supported; other assets cannot be added as trading tokens";
+
+export function parseUsdtAsset(raw: unknown): "USDT" {
+  if (raw === undefined || raw === "USDT") {
+    return "USDT";
+  }
+  throw new HttpError(400, ONLY_USDT_ERROR);
+}
+
+export function parseWalletAddPayload(rawBody: unknown) {
   const body = ensurePlainObject(rawBody);
+  const asset = parseUsdtAsset(body.asset);
+  const amount = parsePositiveInt(body.amount, "amount");
+  if (amount > MAX_POSTGRES_INT32) {
+    throw new HttpError(400, "amount exceeds maximum supported integer");
+  }
+  return { asset, amount };
+}
+
+export function parseWalletSendPayload(
+  rawBody: unknown,
+  defaultAddress: string,
+) {
+  const body = ensurePlainObject(rawBody);
+  const asset = parseUsdtAsset(body.asset);
   const amount = parsePositiveInt(body.amount, "amount");
   if (amount > MAX_POSTGRES_INT32) {
     throw new HttpError(400, "amount exceeds maximum supported integer");
   }
 
-  let address: string | undefined;
-  if (body.address !== undefined && body.address !== null) {
-    if (typeof body.address !== "string") {
-      throw new HttpError(400, "address must be a string");
-    }
-    const trimmed = body.address.trim();
-    if (trimmed.length > 256) {
-      throw new HttpError(400, "address must be at most 256 characters");
-    }
-    if (trimmed.length > 0) {
-      address = trimmed;
-    }
-  }
+  const toAddress =
+    body.toAddress === undefined || body.toAddress === null
+      ? defaultAddress
+      : parseNonEmptyString(body.toAddress, "toAddress", 256);
 
-  return { address, amount };
+  return { asset, amount, toAddress };
 }
 
-export function parseConversionDirection(
-  raw: unknown,
-): ConversionDirection {
-  if (raw === "usdt_to_token" || raw === ConversionDirection.UsdtToTradeToken) {
-    return ConversionDirection.UsdtToTradeToken;
-  }
-  if (raw === "token_to_usdt" || raw === ConversionDirection.TradeTokenToUsdt) {
-    return ConversionDirection.TradeTokenToUsdt;
+export function parseTransferDirection(raw: unknown): TransferDirection {
+  if (
+    raw === TransferDirection.DepositFromWallet ||
+    raw === TransferDirection.WithdrawToWallet
+  ) {
+    return raw;
   }
   throw new HttpError(
     400,
-    "Invalid conversion direction; expected 'usdt_to_token' or 'token_to_usdt'",
+    "Invalid transfer direction; expected 'DepositFromWallet' or 'WithdrawToWallet'",
   );
 }
 
-export function parseConvertPayload(
-  rawBody: unknown,
-  forcedDirection?: ConversionDirection,
-) {
-  const body = ensurePlainObject(rawBody);
-  const amount = parsePositiveInt(body.amount, "amount");
-  if (amount > MAX_POSTGRES_INT32) {
-    throw new HttpError(400, "amount exceeds maximum supported integer");
-  }
-
-  const direction = forcedDirection ?? parseConversionDirection(body.direction);
-  return { direction, amount };
-}
-
-export function parseConversionsQuery(source: Record<string, unknown>) {
-  let direction: ConversionDirection | undefined;
-  if (source.direction !== undefined && source.direction !== "") {
-    direction = parseConversionDirection(source.direction);
-  }
-
+function parsePaginationQuery(source: Record<string, unknown>) {
   let limit = 50;
   if (source.limit !== undefined && source.limit !== "") {
     const parsed = Number(source.limit);
@@ -252,6 +246,16 @@ export function parseConversionsQuery(source: Record<string, unknown>) {
     offset = parsed;
   }
 
+  return { limit, offset };
+}
+
+export function parseWalletTransfersQuery(source: Record<string, unknown>) {
+  let direction: TransferDirection | undefined;
+  if (source.direction !== undefined && source.direction !== "") {
+    direction = parseTransferDirection(source.direction);
+  }
+
+  const { limit, offset } = parsePaginationQuery(source);
   return { direction, limit, offset };
 }
 
@@ -268,6 +272,52 @@ export function parseOptionalString(raw: unknown): string | undefined {
   if (typeof raw !== "string") return undefined;
   const trimmed = raw.trim();
   return trimmed || undefined;
+}
+
+const MAX_USERNAME_LENGTH = 32;
+
+function hasControlCharacters(value: string): boolean {
+  for (let i = 0; i < value.length; i += 1) {
+    const code = value.charCodeAt(i);
+    if (code <= 0x1f || code === 0x7f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+/** Validates PATCH /me payloads for setting or clearing a user's display username. */
+export function parseUpdateUsernamePayload(body: unknown): {
+  username: string | null;
+} {
+  const obj = ensurePlainObject(body);
+  const rawUsername = obj.username;
+
+  if (rawUsername === null) {
+    return { username: null };
+  }
+  if (typeof rawUsername !== "string") {
+    throw new HttpError(400, "username must be a string or null");
+  }
+  if (hasControlCharacters(rawUsername)) {
+    throw new HttpError(
+      400,
+      "username cannot contain control characters or newlines",
+    );
+  }
+
+  const trimmed = rawUsername.trim();
+  if (!trimmed) {
+    return { username: null };
+  }
+  if (trimmed.length > MAX_USERNAME_LENGTH) {
+    throw new HttpError(
+      400,
+      `username must be at most ${MAX_USERNAME_LENGTH} characters`,
+    );
+  }
+
+  return { username: trimmed };
 }
 
 export function parseHistoryQuery(source: Record<string, unknown>) {
@@ -301,23 +351,7 @@ export function parseHistoryQuery(source: Record<string, unknown>) {
     }
   }
 
-  let limit = 50;
-  if (source.limit !== undefined && source.limit !== "") {
-    const parsed = Number(source.limit);
-    if (!Number.isInteger(parsed) || parsed < 1 || parsed > 100) {
-      throw new HttpError(400, "limit must be an integer between 1 and 100");
-    }
-    limit = parsed;
-  }
-
-  let offset = 0;
-  if (source.offset !== undefined && source.offset !== "") {
-    const parsed = Number(source.offset);
-    if (!Number.isInteger(parsed) || parsed < 0) {
-      throw new HttpError(400, "offset must be a non-negative integer");
-    }
-    offset = parsed;
-  }
+  const { limit, offset } = parsePaginationQuery(source);
 
   return { marketId, orderType, status, limit, offset };
 }

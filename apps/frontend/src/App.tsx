@@ -1,19 +1,19 @@
 import { useCallback, useEffect, useState } from "react";
-import { Header, type AppTab } from "./components/Header";
+import { Header, type AppView } from "./components/Header";
 import { MarketList } from "./components/MarketList";
 import { Orderbook } from "./components/Orderbook";
-import { PortfolioPanel } from "./components/PortfolioPanel";
-import {
-  type ConvertActionResult,
-  TokenConverterModal,
-} from "./components/TokenConverter";
+import { UserWindow } from "./components/PortfolioPanel";
 import { TradePanel, type TradeTab } from "./components/TradePanel";
+import {
+  type WalletActionResult,
+  type WalletTransferTab,
+} from "./components/WalletTransfer";
 import { useSupabase } from "./hooks/useSupabase";
 import { useUser } from "./hooks/useUser";
 import {
+  addWalletUsdt,
   buyOrder,
   cancelOrder,
-  convertTokens,
   getApiErrorMessage,
   getHealth,
   getHistory,
@@ -24,15 +24,20 @@ import {
   mergeShares,
   redeemShares,
   sellOrder,
+  sendWalletUsdt,
   splitShares,
+  updateUsername,
 } from "./lib/api";
-import { formatCents, formatShares } from "./lib/format";
+import {
+  formatAddress,
+  formatCents,
+  formatShares,
+  formatTokens,
+} from "./lib/format";
 import type {
   BookSide,
   BuyOrderPayload,
   CancelOrderPayload,
-  ConvertDirectionInput,
-  ConvertPayload,
   Market,
   MarketOrderbookResponse,
   OrderHistoryItem,
@@ -41,6 +46,8 @@ import type {
   SellOrderPayload,
   SplitMergePayload,
   UserProfile,
+  WalletAddPayload,
+  WalletSendPayload,
 } from "./types/market";
 
 interface SolanaPublicKeyLike {
@@ -66,9 +73,8 @@ interface FeedbackBanner {
   text: string;
 }
 
-interface ConverterModalState {
-  open: boolean;
-  initialDirection: ConvertDirectionInput;
+interface UserWalletPrefill {
+  initialTab: WalletTransferTab;
   suggestedAmountCents: number | null;
   instanceKey: number;
 }
@@ -112,9 +118,12 @@ function App() {
   const supabase = useSupabase();
   const { claims, loading: authLoading } = useUser();
 
-  const [activeTab, setActiveTab] = useState<AppTab>("markets");
+  const [activeView, setActiveView] = useState<AppView>("markets");
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
   const [feedback, setFeedback] = useState<FeedbackBanner | null>(null);
+  const [dismissedBonusUserId, setDismissedBonusUserId] = useState<
+    string | null
+  >(null);
 
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
@@ -132,6 +141,7 @@ function App() {
 
   const [tradeTab, setTradeTab] = useState<TradeTab>("buy");
   const [tradeSide, setTradeSide] = useState<PositionType>("Yes");
+  const [tradeAmountInput, setTradeAmountInput] = useState("10");
   const [tradePriceInput, setTradePriceInput] = useState("50");
 
   const [profile, setProfile] = useState<UserProfile | null>(null);
@@ -144,12 +154,12 @@ function App() {
   );
   const [historyRefreshKey, setHistoryRefreshKey] = useState(0);
 
-  const [converterModal, setConverterModal] = useState<ConverterModalState>({
-    open: false,
-    initialDirection: "usdt_to_token",
-    suggestedAmountCents: null,
-    instanceKey: 0,
-  });
+  const [userWalletPrefill, setUserWalletPrefill] =
+    useState<UserWalletPrefill>({
+      initialTab: "add",
+      suggestedAmountCents: null,
+      instanceKey: 0,
+    });
 
   const isConnected = Boolean(claims);
   const effectiveProfile = isConnected ? profile : null;
@@ -371,20 +381,33 @@ function App() {
     };
   }, [claims, fetchMarketOpenOrders, selectedMarketId]);
 
-  const handleOpenConverter = (options?: {
-    direction?: ConvertDirectionInput;
+  const handleOpenUserWallet = (options?: {
+    tab?: WalletTransferTab;
     suggestedAmountCents?: number | null;
   }) => {
-    setConverterModal((prev) => ({
-      open: true,
-      initialDirection: options?.direction ?? "usdt_to_token",
+    setUserWalletPrefill((prev) => ({
+      initialTab: options?.tab ?? "add",
       suggestedAmountCents: options?.suggestedAmountCents ?? null,
       instanceKey: prev.instanceKey + 1,
     }));
+    setActiveView("user");
+    window.scrollTo({ top: 0, behavior: "smooth" });
   };
 
-  const handleCloseConverter = () => {
-    setConverterModal((prev) => ({ ...prev, open: false }));
+  const handleOpenUserWindow = () => {
+    if (activeView === "user") {
+      return;
+    }
+    setUserWalletPrefill((prev) => ({
+      initialTab: "add",
+      suggestedAmountCents: null,
+      instanceKey: prev.instanceKey + 1,
+    }));
+    setActiveView("user");
+  };
+
+  const handleGoHome = () => {
+    setActiveView("markets");
   };
 
   const handleConnect = async () => {
@@ -430,11 +453,11 @@ function App() {
         win.solana === detectedWallet
           ? {
               chain: "solana" as const,
-              statement: "Sign in to Prediction Market",
+              statement: "Sign in to mody",
             }
           : {
               chain: "solana" as const,
-              statement: "Sign in to Prediction Market",
+              statement: "Sign in to mody",
               wallet: detectedWallet as unknown as Web3SolanaWallet,
             };
 
@@ -450,7 +473,7 @@ function App() {
       setFeedback({
         kind: "error",
         text: isMissingWallet
-          ? "No Solana wallet extension found. Install Phantom, Solflare, or another Solana wallet extension and refresh to connect."
+          ? "No Solana wallet extension found. Install Phantom, Solflare, or another Solana wallet browser extension and refresh to connect."
           : msg,
       });
     } finally {
@@ -470,7 +493,8 @@ function App() {
       setProfile(null);
       setPositions([]);
       setSelectedMarketOrders([]);
-      setConverterModal((prev) => ({ ...prev, open: false }));
+      setDismissedBonusUserId(null);
+      setActiveView("markets");
     } finally {
       setDisconnecting(false);
     }
@@ -521,9 +545,9 @@ function App() {
     }
   };
 
-  const handleConvertTokens = async (
-    payload: ConvertPayload,
-  ): Promise<ConvertActionResult> => {
+  const handleAddUsdt = async (
+    payload: WalletAddPayload,
+  ): Promise<WalletActionResult> => {
     setFeedback(null);
     const token = await getAccessToken();
     if (!token) {
@@ -533,18 +557,41 @@ function App() {
     }
 
     try {
-      const res = await convertTokens(token, payload);
+      const res = await addWalletUsdt(token, payload);
       setProfile(res.updatedUser);
-      const summary =
-        res.direction === "UsdtToTradeToken"
-          ? `Converted ${formatCents(res.amount)} USDT → ${formatCents(res.amount)} Trade Tokens.`
-          : `Converted ${formatCents(res.amount)} Trade Tokens → ${formatCents(res.amount)} USDT.`;
-      setFeedback({ kind: "success", text: summary });
+      setFeedback({
+        kind: "success",
+        text: `Added ${formatCents(res.amount)} USDT → +${formatCents(res.amount)} Trading Tokens.`,
+      });
       await refreshWorkspace();
       return { ok: true };
     } catch (err) {
-      const msg = getApiErrorMessage(err);
+      return { ok: false, error: getApiErrorMessage(err) };
+    }
+  };
+
+  const handleSendUsdt = async (
+    payload: WalletSendPayload,
+  ): Promise<WalletActionResult> => {
+    setFeedback(null);
+    const token = await getAccessToken();
+    if (!token) {
+      const msg = "Please connect your wallet first.";
+      setFeedback({ kind: "error", text: msg });
       return { ok: false, error: msg };
+    }
+
+    try {
+      const res = await sendWalletUsdt(token, payload);
+      setProfile(res.updatedUser);
+      setFeedback({
+        kind: "success",
+        text: `Sent ${formatCents(res.amount)} USDT to ${formatAddress(res.transfer.walletAddress, 6, 6)}.`,
+      });
+      await refreshWorkspace();
+      return { ok: true };
+    } catch (err) {
+      return { ok: false, error: getApiErrorMessage(err) };
     }
   };
 
@@ -562,14 +609,14 @@ function App() {
       const sideLabel = payload.type ?? "Yes";
       let summaryText = `Buy order ${res.status.toLowerCase()}: `;
       if (res.filledQty > 0 && res.remainingQty === 0) {
-        summaryText += `filled ${formatShares(res.filledQty)} ${sideLabel} shares for ${formatCents(res.actualCost)} in Trade Tokens.`;
+        summaryText += `filled ${formatShares(res.filledQty)} ${sideLabel} shares for ${formatCents(res.actualCost)} in Trading Tokens.`;
       } else if (res.filledQty > 0) {
-        summaryText += `filled ${formatShares(res.filledQty)} shares for ${formatCents(res.actualCost)} in Trade Tokens; ${formatShares(res.remainingQty)} resting on book.`;
+        summaryText += `filled ${formatShares(res.filledQty)} shares for ${formatCents(res.actualCost)} in Trading Tokens; ${formatShares(res.remainingQty)} resting on book.`;
       } else {
         summaryText += `${formatShares(payload.amount)} ${sideLabel} shares resting at ${payload.price}¢.`;
       }
       if (res.refund > 0) {
-        summaryText += ` Refunded ${formatCents(res.refund)} Trade Tokens price improvement.`;
+        summaryText += ` Refunded ${formatCents(res.refund)} Trading Tokens price improvement.`;
       }
 
       setFeedback({ kind: "success", text: summaryText });
@@ -594,9 +641,9 @@ function App() {
       setProfile(res.updatedUser);
       let summaryText = `Sell order ${res.status.toLowerCase()}: `;
       if (res.filledQty > 0 && res.remainingQty === 0) {
-        summaryText += `sold ${formatShares(res.filledQty)} ${payload.type} shares for ${formatCents(res.proceeds)} in Trade Tokens.`;
+        summaryText += `sold ${formatShares(res.filledQty)} ${payload.type} shares for ${formatCents(res.proceeds)} in Trading Tokens.`;
       } else if (res.filledQty > 0) {
-        summaryText += `sold ${formatShares(res.filledQty)} shares for ${formatCents(res.proceeds)} in Trade Tokens; ${formatShares(res.remainingQty)} resting on book.`;
+        summaryText += `sold ${formatShares(res.filledQty)} shares for ${formatCents(res.proceeds)} in Trading Tokens; ${formatShares(res.remainingQty)} resting on book.`;
       } else {
         summaryText += `${formatShares(payload.amount)} ${payload.type} shares resting at ${payload.price}¢.`;
       }
@@ -623,7 +670,7 @@ function App() {
       setProfile(res.updatedUser);
       setFeedback({
         kind: "success",
-        text: `Split ${formatCents(payload.amount * 100)} Trade Tokens into ${formatShares(payload.amount)} Yes + ${formatShares(payload.amount)} No shares.`,
+        text: `Split ${formatCents(payload.amount * 100)} Trading Tokens into ${formatShares(payload.amount)} Yes + ${formatShares(payload.amount)} No shares.`,
       });
       await refreshWorkspace(payload.marketId);
       return true;
@@ -646,7 +693,7 @@ function App() {
       setProfile(res.updatedUser);
       setFeedback({
         kind: "success",
-        text: `Merged ${formatShares(payload.amount)} Yes + No share pairs for ${formatCents(payload.amount * 100)} in Trade Tokens.`,
+        text: `Merged ${formatShares(payload.amount)} Yes + No share pairs for ${formatCents(payload.amount * 100)} in Trading Tokens.`,
       });
       await refreshWorkspace(payload.marketId);
       return true;
@@ -669,7 +716,7 @@ function App() {
       setProfile(res.updatedUser);
       const refundNote =
         res.refundedTokens > 0
-          ? `Refunded ${formatCents(res.refundedTokens)} in Trade Tokens.`
+          ? `Refunded ${formatCents(res.refundedTokens)} in Trading Tokens.`
           : `Restored ${formatShares(res.restoredShares)} ${res.positionType} shares.`;
       setFeedback({
         kind: "success",
@@ -695,7 +742,7 @@ function App() {
       setProfile(res.updatedUser);
       setFeedback({
         kind: "success",
-        text: `Redeemed ${formatShares(res.redeemedQty)} winning ${res.resolution} shares for ${formatCents(res.payout)} in Trade Tokens.`,
+        text: `Redeemed ${formatShares(res.redeemedQty)} winning ${res.resolution} shares for ${formatCents(res.payout)} in Trading Tokens.`,
       });
       await refreshWorkspace(marketId);
     } catch (err) {
@@ -721,9 +768,37 @@ function App() {
     }
   };
 
+  const handleUpdateUsername = async (
+    username: string | null,
+  ): Promise<UserProfile> => {
+    setFeedback(null);
+    const token = await getAccessToken();
+    if (!token) {
+      const msg = "Please connect your wallet first.";
+      setFeedback({ kind: "error", text: msg });
+      throw new Error(msg);
+    }
+
+    try {
+      const updated = await updateUsername(token, username);
+      setProfile(updated);
+      setFeedback({
+        kind: "success",
+        text: updated.username
+          ? `Username updated to "${updated.username}".`
+          : "Username cleared.",
+      });
+      return updated;
+    } catch (err) {
+      const msg = getApiErrorMessage(err);
+      setFeedback({ kind: "error", text: msg });
+      throw err;
+    }
+  };
+
   const handleOpenMarketFromPanel = (marketId: string) => {
     setSelectedMarketId(marketId);
-    setActiveTab("markets");
+    setActiveView("markets");
   };
 
   const selectedMarket =
@@ -739,26 +814,85 @@ function App() {
   const displayAddress =
     effectiveProfile?.address ?? getFallbackWalletAddress(claims);
 
+  const showBonusWelcomeBanner = Boolean(
+    isConnected &&
+      effectiveProfile &&
+      effectiveProfile.bonusBalance > 0 &&
+      dismissedBonusUserId !== effectiveProfile.id,
+  );
+
   return (
     <div className="pm-app">
       <Header
-        activeTab={activeTab}
-        onTabChange={setActiveTab}
+        activeView={activeView}
         isConnected={isConnected}
         authLoading={authLoading}
         connecting={connecting}
-        disconnecting={disconnecting}
-        address={displayAddress}
-        usdtBalance={effectiveProfile?.usdtBalance ?? null}
         tradeTokenBalance={effectiveProfile?.tradeTokenBalance ?? null}
-        apiOnline={apiOnline}
+        onGoHome={handleGoHome}
+        onOpenUserWindow={handleOpenUserWindow}
         onConnect={handleConnect}
-        onDisconnect={handleDisconnect}
-        onOpenConverter={() => handleOpenConverter()}
       />
 
       <main className="pm-main">
         <div className="pm-container pm-stack">
+          {apiOnline === false && (
+            <div className="pm-alert pm-alert--warning" role="status">
+              <span>
+                API Offline: Backend API could not be reached. Market data and
+                trading actions may be unavailable.
+              </span>
+            </div>
+          )}
+
+          {activeView === "markets" &&
+            showBonusWelcomeBanner &&
+            effectiveProfile && (
+              <div
+                className="pm-welcome-banner"
+                role="region"
+                aria-label="Welcome bonus notice"
+              >
+                <div
+                  className="pm-stack-sm"
+                  style={{ gap: 4, flex: "1 1 360px" }}
+                >
+                  <div className="pm-row" style={{ gap: 8, flexWrap: "wrap" }}>
+                    <span className="pm-badge pm-badge--yes">
+                      Welcome Bonus
+                    </span>
+                    <strong className="text-sm text-ink">
+                      {effectiveProfile.bonusBalance >= 10000
+                        ? "100 Bonus Trading Tokens ($100.00) Ready for Betting"
+                        : `${formatTokens(effectiveProfile.bonusBalance)} Bonus Trading Tokens (${formatCents(effectiveProfile.bonusBalance)}) Active`}
+                    </strong>
+                  </div>
+                  <p className="text-xs text-secondary">
+                    {effectiveProfile.bonusBalance >= 10000
+                      ? "You have 100 bonus trading tokens ($100.00) for betting on open markets. Bonus tokens stay for betting, and any profits you win (plus any added USDT) can be sent to your wallet as USDT anytime."
+                      : `Your remaining ${formatTokens(effectiveProfile.bonusBalance)} bonus trading tokens (from your $100.00 welcome bonus) are ready for betting. Any profits you win and any added USDT can be sent to your wallet as USDT anytime.`}
+                  </p>
+                </div>
+                <div className="pm-row" style={{ gap: 8 }}>
+                  <button
+                    type="button"
+                    className="pm-btn pm-btn--secondary pm-btn--sm"
+                    onClick={() => handleOpenUserWallet({ tab: "add" })}
+                  >
+                    Add / Send USDT
+                  </button>
+                  <button
+                    type="button"
+                    className="pm-btn pm-btn--ghost pm-btn--xs"
+                    aria-label="Dismiss welcome banner"
+                    onClick={() => setDismissedBonusUserId(effectiveProfile.id)}
+                  >
+                    Dismiss
+                  </button>
+                </div>
+              </div>
+            )}
+
           {feedback && (
             <div
               className={`pm-alert ${
@@ -782,7 +916,7 @@ function App() {
             </div>
           )}
 
-          {activeTab === "markets" && (
+          {activeView === "markets" && (
             <>
               <MarketList
                 markets={markets}
@@ -825,20 +959,25 @@ function App() {
                     tradeTokenBalance={
                       effectiveProfile?.tradeTokenBalance ?? null
                     }
-                    usdtBalance={effectiveProfile?.usdtBalance ?? null}
+                    withdrawableBalance={
+                      effectiveProfile?.withdrawableBalance ?? null
+                    }
+                    bonusBalance={effectiveProfile?.bonusBalance ?? null}
                     isConnected={isConnected}
                     tab={tradeTab}
                     side={tradeSide}
+                    amountInput={tradeAmountInput}
                     priceInput={tradePriceInput}
                     onTabChange={setTradeTab}
                     onSideChange={setTradeSide}
+                    onAmountInputChange={setTradeAmountInput}
                     onPriceInputChange={setTradePriceInput}
                     onSubmitBuy={handleBuy}
                     onSubmitSell={handleSell}
                     onSubmitSplit={handleSplit}
                     onSubmitMerge={handleMerge}
                     onCancelOrder={handleCancelOrder}
-                    onOpenConverter={handleOpenConverter}
+                    onOpenUserWallet={handleOpenUserWallet}
                     onConnect={handleConnect}
                   />
                 </aside>
@@ -846,36 +985,38 @@ function App() {
             </>
           )}
 
-          {activeTab === "portfolio" && (
-            <PortfolioPanel
+          {activeView === "user" && (
+            <UserWindow
               isConnected={isConnected}
+              address={displayAddress}
               profile={effectiveProfile}
               positions={effectivePositions}
+              markets={markets}
+              selectedMarketId={selectedMarketId}
+              orderbook={activeOrderbook}
+              orderbookLoading={orderbookLoading}
+              redeemingMarketId={redeemingMarketId}
               historyRefreshKey={historyRefreshKey}
+              disconnecting={disconnecting}
+              initialWalletTab={userWalletPrefill.initialTab}
+              suggestedAmountCents={userWalletPrefill.suggestedAmountCents}
+              walletTransferKey={userWalletPrefill.instanceKey}
               getAccessToken={getAccessToken}
-              onConvertTokens={handleConvertTokens}
+              onSelectMarket={setSelectedMarketId}
+              onRefreshOrderbook={handleRefreshOrderbookClick}
+              onUpdateUsername={handleUpdateUsername}
+              onAddUsdt={handleAddUsdt}
+              onSendUsdt={handleSendUsdt}
               onCancelOrder={handleCancelOrder}
               onRedeemShares={handleRedeemShares}
               onOpenMarket={handleOpenMarketFromPanel}
               onConnect={handleConnect}
+              onDisconnect={handleDisconnect}
               onRefreshAccount={handleRefreshAccount}
             />
           )}
         </div>
       </main>
-
-      <TokenConverterModal
-        key={converterModal.instanceKey}
-        open={converterModal.open}
-        isConnected={isConnected}
-        usdtBalance={effectiveProfile?.usdtBalance ?? null}
-        tradeTokenBalance={effectiveProfile?.tradeTokenBalance ?? null}
-        initialDirection={converterModal.initialDirection}
-        suggestedAmountCents={converterModal.suggestedAmountCents}
-        onConvert={handleConvertTokens}
-        onConnect={handleConnect}
-        onClose={handleCloseConverter}
-      />
     </div>
   );
 }

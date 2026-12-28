@@ -336,9 +336,9 @@ export function Orderbook({
                 <strong>Market Resolved: {resolution}</strong>
                 <div className="text-xs" style={{ marginTop: 2 }}>
                   {!isConnected
-                    ? "Connect your wallet to redeem any winning shares at $1.00 in Trade Tokens per share."
+                    ? "Connect your wallet to redeem any winning shares at $1.00 in Trading Tokens per share."
                     : winningQty > 0
-                      ? `You hold ${formatShares(winningQty)} winning ${resolution} shares redeemable for ${formatCents(claimablePayout)} in Trade Tokens.`
+                      ? `You hold ${formatShares(winningQty)} winning ${resolution} shares redeemable for ${formatCents(claimablePayout)} in Trading Tokens.`
                       : `You do not hold any unredeemed ${resolution} shares in this market.`}
                 </div>
               </div>

@@ -5,7 +5,9 @@ import {
   type PrismaClient,
 } from "db";
 import {
+  COLLATERAL_PER_SHARE_PAIR,
   parseOrderbook,
+  proportionalBonusSlice,
   summarizeOrderbook,
   type SideOrderbook,
 } from "./orderbook";
@@ -64,65 +66,141 @@ export async function lockOpenMarket(tx: TxClient, marketId: string) {
   return market;
 }
 
-/** Atomically debits trade tokens for trading/collateralized operations. */
-export async function debitTradeTokens(
-  tx: TxClient,
-  userId: string,
-  amount: number,
-) {
-  const debited = await tx.user.updateMany({
-    where: {
-      id: userId,
-      tradeTokenBalance: { gte: amount },
-    },
-    data: {
-      tradeTokenBalance: { decrement: amount },
-    },
-  });
-  if (debited.count === 0) {
-    throw new HttpError(
-      400,
-      "Insufficient trade token balance; convert USDT to trade tokens first",
-    );
-  }
+export const USER_BALANCE_SELECT = {
+  id: true,
+  address: true,
+  username: true,
+  tradeTokenBalance: true,
+  bonusBalance: true,
+  bonusGranted: true,
+} as const;
+
+export interface UserBalanceRecord {
+  id: string;
+  address: string;
+  username: string | null;
+  tradeTokenBalance: number;
+  bonusBalance: number;
+  bonusGranted: boolean;
 }
 
-/** Credits trade tokens to a user inside a transaction with int32 overflow protection. */
-export async function creditTradeTokens(
-  tx: TxClient,
-  userId: string,
-  amount: number,
-) {
-  if (amount <= 0) return;
+/** Formats user balances including computed withdrawable balance. */
+export function formatUserBalance(user: UserBalanceRecord) {
+  return {
+    id: user.id,
+    address: user.address,
+    username: user.username ?? null,
+    tradeTokenBalance: user.tradeTokenBalance,
+    bonusBalance: user.bonusBalance,
+    withdrawableBalance: Math.max(
+      0,
+      user.tradeTokenBalance - user.bonusBalance,
+    ),
+    bonusGranted: user.bonusGranted,
+  };
+}
+
+/** Acquires a row-level lock on a user inside a transaction. */
+export async function lockUser(tx: TxClient, userId: string) {
+  await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
   const user = await tx.user.findUnique({
     where: { id: userId },
-    select: { tradeTokenBalance: true },
+    select: USER_BALANCE_SELECT,
   });
   if (!user) {
     throw new HttpError(404, "User not found");
   }
+  return user;
+}
+
+/** Acquires a row-level lock on a user's positions in a market. */
+export async function lockUserMarketPositions(
+  tx: TxClient,
+  userId: string,
+  marketId: string,
+) {
+  await tx.$queryRaw`SELECT id FROM "Position" WHERE "userId" = ${userId} AND "marketId" = ${marketId} FOR UPDATE`;
+}
+
+/** Atomically debits trade tokens for trading/collateralized operations, spending bonusBalance first. */
+export async function debitTradeTokens(
+  tx: TxClient,
+  userId: string,
+  amount: number,
+): Promise<{ bonusUsed: number }> {
+  const user = await lockUser(tx, userId);
+  if (user.tradeTokenBalance < amount) {
+    throw new HttpError(
+      400,
+      "Insufficient trade token balance; add USDT from your wallet first",
+    );
+  }
+  const bonusUsed = Math.min(user.bonusBalance, amount);
+  await tx.user.update({
+    where: { id: userId },
+    data: {
+      tradeTokenBalance: { decrement: amount },
+      ...(bonusUsed > 0 ? { bonusBalance: { decrement: bonusUsed } } : {}),
+    },
+  });
+  return { bonusUsed };
+}
+
+/** Credits trade tokens and bonus recovery to an already-locked user with int32 overflow checks. */
+export async function creditLockedUser(
+  tx: TxClient,
+  user: UserBalanceRecord,
+  amount: number,
+  bonusRecovered = 0,
+) {
+  const safeBonus = Math.min(amount, Math.max(0, bonusRecovered));
+  if (amount <= 0 && safeBonus <= 0) return;
+
   if (user.tradeTokenBalance + amount > MAX_POSTGRES_INT32) {
     throw new HttpError(
       400,
       "Resulting trade token balance exceeds maximum integer limit",
     );
   }
+  if (user.bonusBalance + safeBonus > MAX_POSTGRES_INT32) {
+    throw new HttpError(
+      400,
+      "Resulting bonus balance exceeds maximum integer limit",
+    );
+  }
   await tx.user.update({
-    where: { id: userId },
+    where: { id: user.id },
     data: {
-      tradeTokenBalance: { increment: amount },
+      ...(amount > 0 ? { tradeTokenBalance: { increment: amount } } : {}),
+      ...(safeBonus > 0 ? { bonusBalance: { increment: safeBonus } } : {}),
     },
   });
 }
 
-/** Adds Yes/No shares to a user's market position. */
+/** Credits trade tokens (and recovers bonusBasis into bonusBalance) inside a transaction with int32 overflow protection. */
+export async function creditTradeTokens(
+  tx: TxClient,
+  userId: string,
+  amount: number,
+  bonusRecovered = 0,
+) {
+  const safeBonus = Math.min(amount, Math.max(0, bonusRecovered));
+  if (amount <= 0 && safeBonus <= 0) return;
+
+  const user = await lockUser(tx, userId);
+  await creditLockedUser(tx, user, amount, safeBonus);
+}
+
+/** Adds Yes/No shares and optional bonus cost basis to a user's market position. */
 export async function addShares(
   tx: TxClient,
   userId: string,
   marketId: string,
   type: PositionType,
   qty: number,
+  bonusCost = 0,
 ) {
+  const safeBonusCost = Math.max(0, bonusCost);
   return tx.position.upsert({
     where: {
       userId_marketId_type: { userId, marketId, type },
@@ -132,14 +210,18 @@ export async function addShares(
       marketId,
       type,
       qty,
+      bonusCost: safeBonusCost,
     },
     update: {
       qty: { increment: qty },
+      ...(safeBonusCost > 0
+        ? { bonusCost: { increment: safeBonusCost } }
+        : {}),
     },
   });
 }
 
-/** Atomically deducts available shares from a user's market position. */
+/** Atomically deducts available shares and proportional bonusCost from a user's market position. */
 export async function deductShares(
   tx: TxClient,
   userId: string,
@@ -148,25 +230,199 @@ export async function deductShares(
   qty: number,
   errorMessage: string,
 ) {
-  const updated = await tx.position.updateMany({
-    where: {
-      userId,
-      marketId,
-      type,
-      qty: { gte: qty },
-    },
-    data: {
-      qty: { decrement: qty },
-    },
-  });
-  if (updated.count === 0) {
-    throw new HttpError(400, errorMessage);
-  }
-  return tx.position.findUniqueOrThrow({
+  await lockUserMarketPositions(tx, userId, marketId);
+  const existing = await tx.position.findUnique({
     where: {
       userId_marketId_type: { userId, marketId, type },
     },
   });
+  if (!existing || existing.qty < qty) {
+    throw new HttpError(400, errorMessage);
+  }
+
+  const bonusBasisUsed = proportionalBonusSlice(
+    existing.bonusCost,
+    qty,
+    existing.qty,
+  );
+
+  const position = await tx.position.update({
+    where: { id: existing.id },
+    data: {
+      qty: { decrement: qty },
+      ...(bonusBasisUsed > 0
+        ? { bonusCost: { decrement: bonusBasisUsed } }
+        : {}),
+    },
+  });
+
+  return { position, bonusBasisUsed };
+}
+
+export interface BookBonusSide {
+  type: PositionType;
+  book: SideOrderbook;
+  bookChanged: boolean;
+}
+
+async function applyBonusDeltaToSide(
+  tx: TxClient,
+  params: {
+    userId: string;
+    marketId: string;
+    side: BookBonusSide;
+    amount: number;
+    mode: "reclaim" | "transfer";
+  },
+): Promise<{ applied: number; updatedPositionBonusCost: number | null }> {
+  let remaining = Math.max(0, params.amount);
+  let updatedPositionBonusCost: number | null = null;
+
+  if (remaining === 0) {
+    return { applied: 0, updatedPositionBonusCost };
+  }
+
+  const pos = await tx.position.findUnique({
+    where: {
+      userId_marketId_type: {
+        userId: params.userId,
+        marketId: params.marketId,
+        type: params.side.type,
+      },
+    },
+  });
+
+  if (pos) {
+    const posDelta =
+      params.mode === "reclaim"
+        ? Math.min(remaining, Math.max(0, pos.bonusCost))
+        : Math.min(
+            remaining,
+            Math.max(0, pos.qty * COLLATERAL_PER_SHARE_PAIR - pos.bonusCost),
+          );
+
+    if (posDelta > 0) {
+      const updatedPos = await tx.position.update({
+        where: { id: pos.id },
+        data: {
+          bonusCost:
+            params.mode === "reclaim"
+              ? { decrement: posDelta }
+              : { increment: posDelta },
+        },
+      });
+      updatedPositionBonusCost = updatedPos.bonusCost;
+      remaining -= posDelta;
+    } else {
+      updatedPositionBonusCost = pos.bonusCost;
+    }
+  }
+
+  if (remaining > 0) {
+    for (const ask of params.side.book.asks) {
+      if (ask.userId !== params.userId) continue;
+      const currentBonus = Math.max(0, ask.bonusCost ?? 0);
+      const askDelta =
+        params.mode === "reclaim"
+          ? Math.min(remaining, currentBonus)
+          : Math.min(
+              remaining,
+              Math.max(0, ask.qty * COLLATERAL_PER_SHARE_PAIR - currentBonus),
+            );
+      if (askDelta > 0) {
+        ask.bonusCost =
+          params.mode === "reclaim"
+            ? currentBonus - askDelta
+            : currentBonus + askDelta;
+        params.side.bookChanged = true;
+        remaining -= askDelta;
+        if (remaining === 0) break;
+      }
+    }
+  }
+
+  return {
+    applied: params.amount - remaining,
+    updatedPositionBonusCost,
+  };
+}
+
+/** Reconciles proceeds or collateral against bonusCost across target sides in the same market. */
+export async function reconcileMarketBonusBasis(
+  tx: TxClient,
+  params: {
+    userId: string;
+    marketId: string;
+    proceeds: number;
+    basisUsed: number;
+    targetSides: BookBonusSide[];
+  },
+): Promise<{
+  bonusRecovered: number;
+  updatedBonusCostByType: Partial<Record<PositionType, number>>;
+}> {
+  const updatedBonusCostByType: Partial<Record<PositionType, number>> = {};
+
+  if (params.proceeds > params.basisUsed) {
+    let remainingExcess = params.proceeds - params.basisUsed;
+    let totalReclaimed = 0;
+
+    for (const side of params.targetSides) {
+      if (remainingExcess === 0) break;
+      const { applied, updatedPositionBonusCost } = await applyBonusDeltaToSide(
+        tx,
+        {
+          userId: params.userId,
+          marketId: params.marketId,
+          side,
+          amount: remainingExcess,
+          mode: "reclaim",
+        },
+      );
+      if (updatedPositionBonusCost !== null) {
+        updatedBonusCostByType[side.type] = updatedPositionBonusCost;
+      }
+      totalReclaimed += applied;
+      remainingExcess -= applied;
+    }
+
+    return {
+      bonusRecovered: params.basisUsed + totalReclaimed,
+      updatedBonusCostByType,
+    };
+  }
+
+  if (params.proceeds < params.basisUsed) {
+    let remainingShortfall = params.basisUsed - params.proceeds;
+
+    for (const side of params.targetSides) {
+      if (remainingShortfall === 0) break;
+      const { applied, updatedPositionBonusCost } = await applyBonusDeltaToSide(
+        tx,
+        {
+          userId: params.userId,
+          marketId: params.marketId,
+          side,
+          amount: remainingShortfall,
+          mode: "transfer",
+        },
+      );
+      if (updatedPositionBonusCost !== null) {
+        updatedBonusCostByType[side.type] = updatedPositionBonusCost;
+      }
+      remainingShortfall -= applied;
+    }
+
+    return {
+      bonusRecovered: params.proceeds,
+      updatedBonusCostByType,
+    };
+  }
+
+  return {
+    bonusRecovered: params.proceeds,
+    updatedBonusCostByType,
+  };
 }
 
 /** Creates a new prediction market with empty Yes/No orderbooks. */
@@ -218,19 +474,25 @@ export async function resolvePredictionMarket(
     const yesBook = parseOrderbook(market.yesOrderbook);
     const noBook = parseOrderbook(market.noOrderbook);
 
-    const bidRefunds = new Map<string, number>();
+    const bidRefunds = new Map<string, { tokens: number; bonus: number }>();
     const askRestores = new Map<
       string,
-      { userId: string; type: PositionType; qty: number }
+      { userId: string; type: PositionType; qty: number; bonusCost: number }
     >();
     const cancelledOrderIds: string[] = [];
 
     for (const bid of [...yesBook.bids, ...noBook.bids]) {
       cancelledOrderIds.push(bid.id);
-      bidRefunds.set(
-        bid.userId,
-        (bidRefunds.get(bid.userId) ?? 0) + bid.qty * bid.price,
+      const tokenRefund = bid.qty * bid.price;
+      const bonusRefund = Math.min(
+        tokenRefund,
+        Math.max(0, bid.bonusEscrowed ?? 0),
       );
+      const current = bidRefunds.get(bid.userId);
+      bidRefunds.set(bid.userId, {
+        tokens: (current?.tokens ?? 0) + tokenRefund,
+        bonus: (current?.bonus ?? 0) + bonusRefund,
+      });
     }
 
     for (const ask of yesBook.asks) {
@@ -241,6 +503,8 @@ export async function resolvePredictionMarket(
         userId: ask.userId,
         type: PositionType.Yes,
         qty: (current?.qty ?? 0) + ask.qty,
+        bonusCost:
+          (current?.bonusCost ?? 0) + Math.max(0, ask.bonusCost ?? 0),
       });
     }
 
@@ -252,11 +516,14 @@ export async function resolvePredictionMarket(
         userId: ask.userId,
         type: PositionType.No,
         qty: (current?.qty ?? 0) + ask.qty,
+        bonusCost:
+          (current?.bonusCost ?? 0) + Math.max(0, ask.bonusCost ?? 0),
       });
     }
 
     for (const refundUserId of Array.from(bidRefunds.keys()).sort()) {
-      await creditTradeTokens(tx, refundUserId, bidRefunds.get(refundUserId)!);
+      const refund = bidRefunds.get(refundUserId)!;
+      await creditTradeTokens(tx, refundUserId, refund.tokens, refund.bonus);
     }
 
     for (const restoreKey of Array.from(askRestores.keys()).sort()) {
@@ -267,6 +534,7 @@ export async function resolvePredictionMarket(
         params.marketId,
         restore.type,
         restore.qty,
+        restore.bonusCost,
       );
     }
 
@@ -291,59 +559,5 @@ export async function resolvePredictionMarket(
       market: formatMarketSummary(updatedMarket),
       cancelledOrdersCount: cancelledOrderIds.length,
     };
-  });
-}
-
-/** Credits USDT balance (in cents) to a wallet address, creating the user if needed. */
-export async function creditUserUsdt(
-  db: PrismaClient,
-  params: { address: string; amount: number },
-) {
-  const address = params.address.trim();
-  if (!address) {
-    throw new HttpError(400, "address must be a non-empty string");
-  }
-  if (!Number.isInteger(params.amount) || params.amount <= 0) {
-    throw new HttpError(400, "amount must be a positive integer");
-  }
-
-  return db.$transaction(async (tx) => {
-    const existing = await tx.user.findUnique({ where: { address } });
-    if (existing) {
-      if (existing.usdtBalance + params.amount > MAX_POSTGRES_INT32) {
-        throw new HttpError(
-          400,
-          "Resulting USDT balance exceeds maximum integer limit",
-        );
-      }
-      return tx.user.update({
-        where: { id: existing.id },
-        data: { usdtBalance: { increment: params.amount } },
-        select: {
-          id: true,
-          address: true,
-          usdtBalance: true,
-          tradeTokenBalance: true,
-        },
-      });
-    }
-
-    if (params.amount > MAX_POSTGRES_INT32) {
-      throw new HttpError(400, "amount exceeds maximum integer limit");
-    }
-
-    return tx.user.create({
-      data: {
-        address,
-        usdtBalance: params.amount,
-        tradeTokenBalance: 0,
-      },
-      select: {
-        id: true,
-        address: true,
-        usdtBalance: true,
-        tradeTokenBalance: true,
-      },
-    });
   });
 }

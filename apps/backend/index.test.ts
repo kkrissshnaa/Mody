@@ -10,10 +10,7 @@ import {
   it,
   mock,
 } from "bun:test";
-import {
-  resetAdminState,
-  setAdminStateFilePath,
-} from "./admin-state";
+import { resetAdminState, setAdminStateFilePath } from "./admin-state";
 
 const ORIGINAL_NODE_ENV = process.env.NODE_ENV;
 const DEFAULT_TEST_ADMIN_ADDRESS =
@@ -24,22 +21,26 @@ process.env.SUPABASE_SECRET_KEY = "test-secret-key";
 process.env.DATABASE_URL = "postgresql://user:pass@localhost:5432/test";
 process.env.ADMIN_ADDRESSES = DEFAULT_TEST_ADMIN_ADDRESS;
 
-type MockConversionDirection = "UsdtToTradeToken" | "TradeTokenToUsdt";
+type MockTransferDirection = "DepositFromWallet" | "WithdrawToWallet";
 
 interface MockUser {
   id: string;
   address: string;
-  usdtBalance: number;
+  username: string | null;
   tradeTokenBalance: number;
+  bonusBalance: number;
+  bonusGranted: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
 
-interface MockTokenConversion {
+interface MockWalletTransfer {
   id: string;
   userId: string;
-  direction: MockConversionDirection;
+  direction: MockTransferDirection;
+  asset: string;
   amount: number;
+  walletAddress: string;
   createdAt: Date;
 }
 
@@ -63,6 +64,7 @@ interface MockPosition {
   marketId: string;
   type: "Yes" | "No";
   qty: number;
+  bonusCost: number;
 }
 
 interface MockOrder {
@@ -81,7 +83,7 @@ interface MockOrder {
 
 interface DbState {
   users: MockUser[];
-  tokenConversions: MockTokenConversion[];
+  walletTransfers: MockWalletTransfer[];
   markets: MockMarket[];
   positions: MockPosition[];
   orders: MockOrder[];
@@ -90,8 +92,10 @@ interface DbState {
 interface UserSelect {
   id?: boolean;
   address?: boolean;
-  usdtBalance?: boolean;
+  username?: boolean;
   tradeTokenBalance?: boolean;
+  bonusBalance?: boolean;
+  bonusGranted?: boolean;
 }
 
 type BalanceMutation = number | { increment?: number; decrement?: number };
@@ -114,12 +118,13 @@ const authState: {
 
 let dbState: DbState = {
   users: [],
-  tokenConversions: [],
+  walletTransfers: [],
   markets: [],
   positions: [],
   orders: [],
 };
 
+let rawQueries: string[] = [];
 let txQueue = Promise.resolve();
 let idCounter = 1;
 
@@ -130,7 +135,7 @@ function nextTimestamp(): Date {
 function cloneState(src: DbState): DbState {
   return {
     users: src.users.map((u) => ({ ...u })),
-    tokenConversions: src.tokenConversions.map((c) => ({ ...c })),
+    walletTransfers: src.walletTransfers.map((t) => ({ ...t })),
     markets: src.markets.map((m) => ({
       ...m,
       yesOrderbook: structuredClone(m.yesOrderbook),
@@ -156,22 +161,26 @@ function pickUserFields(user: MockUser, select?: UserSelect) {
   return {
     ...(select.id ? { id: user.id } : {}),
     ...(select.address ? { address: user.address } : {}),
-    ...(select.usdtBalance ? { usdtBalance: user.usdtBalance } : {}),
+    ...(select.username ? { username: user.username } : {}),
     ...(select.tradeTokenBalance
       ? { tradeTokenBalance: user.tradeTokenBalance }
+      : {}),
+    ...(select.bonusBalance ? { bonusBalance: user.bonusBalance } : {}),
+    ...(select.bonusGranted !== undefined
+      ? { bonusGranted: user.bonusGranted }
       : {}),
   };
 }
 
-function totalSystemCollateral(): number {
-  return dbState.users.reduce(
-    (sum, user) => sum + user.usdtBalance + user.tradeTokenBalance,
-    0,
-  );
+function totalUserTradeTokens(): number {
+  return dbState.users.reduce((sum, user) => sum + user.tradeTokenBalance, 0);
 }
 
 const mockPrismaTables = {
-  $queryRaw: async () => [],
+  $queryRaw: async (strings: TemplateStringsArray) => {
+    rawQueries.push(strings.join("?"));
+    return [];
+  },
   $disconnect: async () => {},
   user: {
     findFirst: async ({
@@ -195,12 +204,14 @@ const mockPrismaTables = {
       create,
     }: {
       where: { id: string };
-      update?: { address?: string };
+      update?: { address?: string; username?: string | null };
       create: {
         id: string;
         address: string;
-        usdtBalance?: number;
+        username?: string | null;
         tradeTokenBalance?: number;
+        bonusBalance?: number;
+        bonusGranted?: boolean;
       };
     }) => {
       let existing = dbState.users.find((u) => u.id === where.id);
@@ -209,15 +220,23 @@ const mockPrismaTables = {
         existing = {
           id: create.id,
           address: create.address,
-          usdtBalance: create.usdtBalance ?? 0,
+          username: create.username ?? null,
           tradeTokenBalance: create.tradeTokenBalance ?? 0,
+          bonusBalance: create.bonusBalance ?? 0,
+          bonusGranted: create.bonusGranted ?? false,
           createdAt: now,
           updatedAt: now,
         };
         dbState.users.push(existing);
-      } else if (update?.address !== undefined) {
-        existing.address = update.address;
-        existing.updatedAt = new Date();
+      } else {
+        if (update?.address !== undefined) {
+          existing.address = update.address;
+          existing.updatedAt = new Date();
+        }
+        if (update?.username !== undefined) {
+          existing.username = update.username;
+          existing.updatedAt = new Date();
+        }
       }
       return existing;
     },
@@ -229,25 +248,31 @@ const mockPrismaTables = {
       where: { id: string };
       data: {
         address?: string;
-        usdtBalance?: BalanceMutation;
+        username?: string | null;
         tradeTokenBalance?: BalanceMutation;
+        bonusBalance?: BalanceMutation;
+        bonusGranted?: boolean;
       };
       select?: UserSelect;
     }) => {
       const user = dbState.users.find((u) => u.id === where.id);
       if (!user) throw new Error("User not found");
       if (data.address !== undefined) user.address = data.address;
-      if (data.usdtBalance !== undefined) {
-        user.usdtBalance = applyBalanceMutation(
-          user.usdtBalance,
-          data.usdtBalance,
-        );
-      }
+      if (data.username !== undefined) user.username = data.username;
       if (data.tradeTokenBalance !== undefined) {
         user.tradeTokenBalance = applyBalanceMutation(
           user.tradeTokenBalance,
           data.tradeTokenBalance,
         );
+      }
+      if (data.bonusBalance !== undefined) {
+        user.bonusBalance = applyBalanceMutation(
+          user.bonusBalance,
+          data.bonusBalance,
+        );
+      }
+      if (data.bonusGranted !== undefined) {
+        user.bonusGranted = data.bonusGranted;
       }
       user.updatedAt = new Date();
       return pickUserFields(user, select);
@@ -258,19 +283,20 @@ const mockPrismaTables = {
     }: {
       where: {
         id: string;
-        usdtBalance?: { gte: number };
+        bonusGranted?: boolean;
         tradeTokenBalance?: { gte: number };
       };
       data: {
-        usdtBalance?: BalanceMutation;
+        bonusGranted?: boolean;
         tradeTokenBalance?: BalanceMutation;
+        bonusBalance?: BalanceMutation;
       };
     }) => {
       const user = dbState.users.find((u) => u.id === where.id);
       if (!user) return { count: 0 };
       if (
-        where.usdtBalance?.gte !== undefined &&
-        user.usdtBalance < where.usdtBalance.gte
+        where.bonusGranted !== undefined &&
+        user.bonusGranted !== where.bonusGranted
       ) {
         return { count: 0 };
       }
@@ -280,16 +306,19 @@ const mockPrismaTables = {
       ) {
         return { count: 0 };
       }
-      if (data.usdtBalance !== undefined) {
-        user.usdtBalance = applyBalanceMutation(
-          user.usdtBalance,
-          data.usdtBalance,
-        );
+      if (data.bonusGranted !== undefined) {
+        user.bonusGranted = data.bonusGranted;
       }
       if (data.tradeTokenBalance !== undefined) {
         user.tradeTokenBalance = applyBalanceMutation(
           user.tradeTokenBalance,
           data.tradeTokenBalance,
+        );
+      }
+      if (data.bonusBalance !== undefined) {
+        user.bonusBalance = applyBalanceMutation(
+          user.bonusBalance,
+          data.bonusBalance,
         );
       }
       user.updatedAt = new Date();
@@ -324,25 +353,29 @@ const mockPrismaTables = {
     },
     count: async () => dbState.users.length,
   },
-  tokenConversion: {
+  walletTransfer: {
     create: async ({
       data,
     }: {
       data: {
         userId: string;
-        direction: MockConversionDirection;
+        direction: MockTransferDirection;
+        asset: string;
         amount: number;
+        walletAddress: string;
       };
     }) => {
-      const conversion: MockTokenConversion = {
-        id: `conv-${idCounter++}`,
+      const transfer: MockWalletTransfer = {
+        id: `txfr-${idCounter++}`,
         userId: data.userId,
         direction: data.direction,
+        asset: data.asset,
         amount: data.amount,
+        walletAddress: data.walletAddress,
         createdAt: nextTimestamp(),
       };
-      dbState.tokenConversions.push(conversion);
-      return conversion;
+      dbState.walletTransfers.push(transfer);
+      return transfer;
     },
     findMany: async ({
       where,
@@ -351,15 +384,15 @@ const mockPrismaTables = {
     }: {
       where: {
         userId: string;
-        direction?: MockConversionDirection;
+        direction?: MockTransferDirection;
       };
       take?: number;
       skip?: number;
     }) => {
-      return dbState.tokenConversions
-        .filter((c) => {
-          if (c.userId !== where.userId) return false;
-          if (where.direction && c.direction !== where.direction) return false;
+      return dbState.walletTransfers
+        .filter((t) => {
+          if (t.userId !== where.userId) return false;
+          if (where.direction && t.direction !== where.direction) return false;
           return true;
         })
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
@@ -538,8 +571,17 @@ const mockPrismaTables = {
           type: "Yes" | "No";
         };
       };
-      create: { userId: string; marketId: string; type: "Yes" | "No"; qty: number };
-      update: { qty: { increment: number } };
+      create: {
+        userId: string;
+        marketId: string;
+        type: "Yes" | "No";
+        qty: number;
+        bonusCost?: number;
+      };
+      update: {
+        qty: { increment: number };
+        bonusCost?: { increment: number };
+      };
     }) => {
       const key = where.userId_marketId_type;
       let existing = dbState.positions.find(
@@ -551,13 +593,40 @@ const mockPrismaTables = {
       if (!existing) {
         existing = {
           id: `pos-${idCounter++}`,
-          ...create,
+          userId: create.userId,
+          marketId: create.marketId,
+          type: create.type,
+          qty: create.qty,
+          bonusCost: create.bonusCost ?? 0,
         };
         dbState.positions.push(existing);
       } else {
         existing.qty += update.qty.increment;
+        if (update.bonusCost?.increment !== undefined) {
+          existing.bonusCost += update.bonusCost.increment;
+        }
       }
       return existing;
+    },
+    update: async ({
+      where,
+      data,
+    }: {
+      where: { id: string };
+      data: {
+        qty?: BalanceMutation;
+        bonusCost?: BalanceMutation;
+      };
+    }) => {
+      const pos = dbState.positions.find((p) => p.id === where.id);
+      if (!pos) throw new Error("Position not found");
+      if (data.qty !== undefined) {
+        pos.qty = applyBalanceMutation(pos.qty, data.qty);
+      }
+      if (data.bonusCost !== undefined) {
+        pos.bonusCost = applyBalanceMutation(pos.bonusCost, data.bonusCost);
+      }
+      return pos;
     },
     updateMany: async ({
       where,
@@ -570,7 +639,10 @@ const mockPrismaTables = {
         type?: "Yes" | "No";
         qty?: { gte: number } | number;
       };
-      data: { qty: { decrement: number } | number };
+      data: {
+        qty?: BalanceMutation;
+        bonusCost?: BalanceMutation;
+      };
     }) => {
       const matches = dbState.positions.filter((p) => {
         if (where.id !== undefined && p.id !== where.id) return false;
@@ -588,10 +660,11 @@ const mockPrismaTables = {
         return true;
       });
       for (const pos of matches) {
-        if (typeof data.qty === "number") {
-          pos.qty = data.qty;
-        } else {
-          pos.qty -= data.qty.decrement;
+        if (data.qty !== undefined) {
+          pos.qty = applyBalanceMutation(pos.qty, data.qty);
+        }
+        if (data.bonusCost !== undefined) {
+          pos.bonusCost = applyBalanceMutation(pos.bonusCost, data.bonusCost);
         }
       }
       return { count: matches.length };
@@ -646,8 +719,7 @@ const mockPrismaTables = {
         status?: MockOrder["status"];
       };
     }) => {
-      const ids =
-        typeof where.id === "string" ? [where.id] : where.id.in;
+      const ids = typeof where.id === "string" ? [where.id] : where.id.in;
       const matches = dbState.orders.filter((o) => ids.includes(o.id));
       for (const order of matches) {
         if (data.filledQty?.increment !== undefined) {
@@ -717,9 +789,9 @@ const mockPrisma = {
 
 void mock.module("db", () => ({
   prisma: mockPrisma,
-  ConversionDirection: {
-    UsdtToTradeToken: "UsdtToTradeToken",
-    TradeTokenToUsdt: "TradeTokenToUsdt",
+  TransferDirection: {
+    DepositFromWallet: "DepositFromWallet",
+    WithdrawToWallet: "WithdrawToWallet",
   },
   PositionType: { Yes: "Yes", No: "No" },
   OrderType: { Buy: "Buy", Sell: "Sell", Split: "Split", Merge: "Merge" },
@@ -789,34 +861,41 @@ describe("Backend API", () => {
 
     const now = new Date();
     idCounter = 10;
+    rawQueries = [];
     dbState = {
       users: [
         {
           id: "user-alice",
           address: "AliceWa11et1111111111111111111111111111111",
-          usdtBalance: 10000,
-          tradeTokenBalance: 0,
+          username: null,
+          tradeTokenBalance: 10000,
+          bonusBalance: 10000,
+          bonusGranted: true,
           createdAt: now,
           updatedAt: now,
         },
         {
           id: "user-bob",
           address: "BobWa11et111111111111111111111111111111111",
-          usdtBalance: 10000,
-          tradeTokenBalance: 0,
+          username: null,
+          tradeTokenBalance: 10000,
+          bonusBalance: 10000,
+          bonusGranted: true,
           createdAt: now,
           updatedAt: now,
         },
         {
           id: "user-admin",
           address: DEFAULT_TEST_ADMIN_ADDRESS,
-          usdtBalance: 50000,
-          tradeTokenBalance: 0,
+          username: null,
+          tradeTokenBalance: 50000,
+          bonusBalance: 10000,
+          bonusGranted: true,
           createdAt: now,
           updatedAt: now,
         },
       ],
-      tokenConversions: [],
+      walletTransfers: [],
       markets: [
         {
           id: "market-open",
@@ -920,7 +999,7 @@ describe("Backend API", () => {
     return { status: res.status, json };
   }
 
-  it("handles health, market listing/filtering, detail, orderbook, and 404 routes", async () => {
+  it("handles health, market listing/filtering, detail, orderbook, and removed routes as 404", async () => {
     const health = await api("/health");
     expect(health.status).toBe(200);
     expect(health.json).toEqual({ status: "ok" });
@@ -937,8 +1016,7 @@ describe("Backend API", () => {
     expect(resolvedOnly.status).toBe(200);
     expect((resolvedOnly.json.markets as Array<{ id: string }>).map((m) => m.id)).toEqual(["market-closed"]);
 
-    const invalidFilter = await api("/markets?status=pending");
-    expect(invalidFilter.status).toBe(400);
+    expect((await api("/markets?status=pending")).status).toBe(400);
 
     const detail = await api("/markets/market-open");
     expect(detail.status).toBe(200);
@@ -948,14 +1026,19 @@ describe("Backend API", () => {
     expect(book.status).toBe(200);
     expect(book.json.yes).toEqual({ bids: [], asks: [], bestBid: null, bestAsk: null });
 
-    const missingMarket = await api("/markets/does-not-exist");
-    expect(missingMarket.status).toBe(404);
+    expect((await api("/markets/does-not-exist")).status).toBe(404);
+    expect((await api("/unknown-endpoint")).status).toBe(404);
 
-    const unknownRoute = await api("/unknown-endpoint");
-    expect(unknownRoute.status).toBe(404);
+    // Removed conversion & web admin routes are 404
+    expect((await api("/convert", { method: "POST", token: "Bearer token-alice", body: { amount: 100 } })).status).toBe(404);
+    expect((await api("/convert/to-tokens", { method: "POST", token: "Bearer token-alice", body: { amount: 100 } })).status).toBe(404);
+    expect((await api("/convert/to-usdt", { method: "POST", token: "Bearer token-alice", body: { amount: 100 } })).status).toBe(404);
+    expect((await api("/conversions", { token: "Bearer token-alice" })).status).toBe(404);
+    expect((await api("/admin/state", { token: "Bearer token-admin" })).status).toBe(404);
+    expect((await api("/admin/credit", { method: "POST", token: "Bearer token-admin", body: { amount: 1000 } })).status).toBe(404);
   });
 
-  it("validates auth headers, /me & /balance dual-balance payloads, auto-creates users, and leaves /admin/* routes 404", async () => {
+  it("grants 100-token bonus once on first connect (new & existing users), never on disconnect/reconnect", async () => {
     expect((await api("/me")).status).toBe(401);
     expect((await api("/balance")).status).toBe(401);
     expect((await api("/balance", { token: "Bearer   " })).status).toBe(401);
@@ -967,52 +1050,93 @@ describe("Backend API", () => {
     };
     expect((await api("/balance", { token: "Bearer no-wallet" })).status).toBe(403);
 
+    // Pre-seeded user returns new UserProfile shape without usdtBalance
     const aliceMe = await api("/me", { token: "Bearer token-alice" });
     expect(aliceMe.status).toBe(200);
     expect(aliceMe.json).toEqual({
       id: "user-alice",
       address: "AliceWa11et1111111111111111111111111111111",
-      usdtBalance: 10000,
-      tradeTokenBalance: 0,
+      username: null,
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+      bonusGranted: true,
     });
+    expect("usdtBalance" in aliceMe.json).toBe(false);
 
-    const aliceBal = await api("/balance", { token: "Bearer token-alice" });
-    expect(aliceBal.status).toBe(200);
-    expect(aliceBal.json).toEqual(aliceMe.json);
-
-    authState.tokens["new-user"] = {
+    // New user connects -> gets 10000 bonus once
+    authState.tokens["new-charlie"] = {
       user: {
         id: "user-charlie",
         user_metadata: { custom_claims: { address: "CharlieWallet123" } },
       },
       error: null,
     };
-    const newBal = await api("/balance", { token: "Bearer new-user" });
-    expect(newBal.status).toBe(200);
-    expect(newBal.json).toEqual({
+    const charlieFirst = await api("/balance", { token: "Bearer new-charlie" });
+    expect(charlieFirst.status).toBe(200);
+    expect(charlieFirst.json).toEqual({
       id: "user-charlie",
       address: "CharlieWallet123",
-      usdtBalance: 0,
-      tradeTokenBalance: 0,
+      username: null,
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+      bonusGranted: true,
     });
 
-    // Removed web admin routes are not exposed -> 404
-    expect((await api("/admin/state", { token: "Bearer token-admin" })).status).toBe(404);
-    expect((await api("/admin/claim", { method: "POST", token: "Bearer token-alice" })).status).toBe(404);
-    expect(
-      (await api("/admin/credit", {
-        method: "POST",
-        token: "Bearer token-admin",
-        body: { amount: 1000 },
-      })).status,
-    ).toBe(404);
-    expect(
-      (await api("/admin/markets", {
-        method: "POST",
-        token: "Bearer token-admin",
-        body: { name: "Blocked", description: "Should be 404" },
-      })).status,
-    ).toBe(404);
+    // Disconnect & reconnect (same user or new Supabase session with same wallet address) NEVER grants a second bonus
+    const charlieSecond = await api("/me", { token: "Bearer new-charlie" });
+    expect(charlieSecond.status).toBe(200);
+    expect(charlieSecond.json).toEqual(charlieFirst.json);
+
+    authState.tokens["charlie-reconnected"] = {
+      user: {
+        id: "user-charlie-session-2",
+        user_metadata: { custom_claims: { address: "CharlieWallet123" } },
+      },
+      error: null,
+    };
+    const charlieReconnect = await api("/me", {
+      token: "Bearer charlie-reconnected",
+    });
+    expect(charlieReconnect.status).toBe(200);
+    expect(charlieReconnect.json).toEqual(charlieFirst.json);
+
+    // Existing pre-migration user with bonusGranted=false receives +10000 atomically once even under concurrent connects
+    const now = new Date();
+    dbState.users.push({
+      id: "user-legacy",
+      address: "LegacyWallet999",
+      username: null,
+      tradeTokenBalance: 500,
+      bonusBalance: 0,
+      bonusGranted: false,
+      createdAt: now,
+      updatedAt: now,
+    });
+    authState.tokens["token-legacy"] = {
+      user: {
+        id: "user-legacy",
+        user_metadata: { custom_claims: { address: "LegacyWallet999" } },
+      },
+      error: null,
+    };
+    const [legacyA, legacyB] = await Promise.all([
+      api("/me", { token: "Bearer token-legacy" }),
+      api("/balance", { token: "Bearer token-legacy" }),
+    ]);
+    expect(legacyA.status).toBe(200);
+    expect(legacyB.status).toBe(200);
+    expect(legacyA.json).toEqual({
+      id: "user-legacy",
+      address: "LegacyWallet999",
+      username: null,
+      tradeTokenBalance: 10500,
+      bonusBalance: 10000,
+      withdrawableBalance: 500,
+      bonusGranted: true,
+    });
+    expect(legacyB.json).toEqual(legacyA.json);
 
     const badJson = await api("/buy", {
       method: "POST",
@@ -1020,310 +1144,692 @@ describe("Backend API", () => {
       rawBody: "{not-valid-json",
     });
     expect(badJson.status).toBe(400);
-
-    const arrayBody = await api("/buy", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: [1, 2, 3],
-    });
-    expect(arrayBody.status).toBe(400);
   });
 
-  it("rejects POST /buy and POST /split when user has usdtBalance=10000 but tradeTokenBalance=0", async () => {
-    expect(dbState.users[0]?.usdtBalance).toBe(10000);
-    expect(dbState.users[0]?.tradeTokenBalance).toBe(0);
+  it("supports PATCH /me username setting, trimming, clearing, validation, auth checks, and GET /me persistence", async () => {
+    expect(
+      (await api("/me", { method: "PATCH", body: { username: "alice" } })).status,
+    ).toBe(401);
+    expect(
+      (
+        await api("/me", {
+          method: "PATCH",
+          token: "Bearer unknown-jwt",
+          body: { username: "alice" },
+        })
+      ).status,
+    ).toBe(401);
 
-    const buyAttempt = await api("/buy", {
-      method: "POST",
+    // Set and trim username
+    const setRes = await api("/me", {
+      method: "PATCH",
       token: "Bearer token-alice",
-      body: { marketId: "market-open", amount: 5, price: 50, type: "Yes" },
+      body: { username: "  alice_trader  " },
     });
-    expect(buyAttempt.status).toBe(400);
-    expect(String(buyAttempt.json.error)).toContain("Insufficient trade token balance");
-
-    const splitAttempt = await api("/split", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { marketId: "market-open", amount: 10 },
-    });
-    expect(splitAttempt.status).toBe(400);
-    expect(String(splitAttempt.json.error)).toContain("Insufficient trade token balance");
-
-    // Verify no balances, orders, positions, or market totalQty were mutated
-    expect(dbState.users[0]?.usdtBalance).toBe(10000);
-    expect(dbState.users[0]?.tradeTokenBalance).toBe(0);
-    expect(dbState.orders).toHaveLength(0);
-    expect(dbState.positions).toHaveLength(0);
-    expect(dbState.markets[0]?.totalQty).toBe(0);
-  });
-
-  it("supports POST /convert, /convert/to-tokens, /convert/to-usdt, and GET /conversions at any time", async () => {
-    const initialSystemTotal = totalSystemCollateral();
-
-    // 1. Convert USDT -> Trade Tokens via POST /convert ("usdt_to_token")
-    const conv1 = await api("/convert", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { direction: "usdt_to_token", amount: 4000 },
-    });
-    expect(conv1.status).toBe(200);
-    expect(conv1.json.direction).toBe("UsdtToTradeToken");
-    expect(conv1.json.amount).toBe(4000);
-    expect(conv1.json.updatedUser).toEqual({
+    expect(setRes.status).toBe(200);
+    expect(setRes.json).toEqual({
       id: "user-alice",
       address: "AliceWa11et1111111111111111111111111111111",
-      usdtBalance: 6000,
-      tradeTokenBalance: 4000,
-    });
-    expect(conv1.json.conversion).toMatchObject({
-      userId: "user-alice",
-      direction: "UsdtToTradeToken",
-      amount: 4000,
+      username: "alice_trader",
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+      bonusGranted: true,
     });
 
-    // 2. Convert USDT -> Trade Tokens via POST /convert/to-tokens
-    const conv2 = await api("/convert/to-tokens", {
+    // GET /me and GET /balance reflect persisted username
+    const getMe = await api("/me", { token: "Bearer token-alice" });
+    expect(getMe.status).toBe(200);
+    expect(getMe.json.username).toBe("alice_trader");
+
+    const getBalance = await api("/balance", { token: "Bearer token-alice" });
+    expect(getBalance.status).toBe(200);
+    expect(getBalance.json.username).toBe("alice_trader");
+
+    // Reject invalid payloads while preserving existing username
+    const invalidBodies: unknown[] = [
+      {},
+      [],
+      { username: 123 },
+      { username: true },
+      { username: {} },
+      { username: "a".repeat(33) },
+      { username: "alice\nbob" },
+      { username: "alice\r" },
+      { username: "alice\t" },
+      { username: "\n" },
+      { username: "alice\u0000" },
+      { username: "alice\u007F" },
+    ];
+    for (const body of invalidBodies) {
+      const bad = await api("/me", {
+        method: "PATCH",
+        token: "Bearer token-alice",
+        body,
+      });
+      expect(bad.status).toBe(400);
+    }
+
+    const stillSet = await api("/me", { token: "Bearer token-alice" });
+    expect(stillSet.status).toBe(200);
+    expect(stillSet.json.username).toBe("alice_trader");
+
+    // Exactly 32 trimmed characters is accepted
+    const maxLen = "x".repeat(32);
+    const maxRes = await api("/me", {
+      method: "PATCH",
+      token: "Bearer token-alice",
+      body: { username: `  ${maxLen}  ` },
+    });
+    expect(maxRes.status).toBe(200);
+    expect(maxRes.json.username).toBe(maxLen);
+
+    // Clear with empty string "" and whitespace-only string
+    const clearEmpty = await api("/me", {
+      method: "PATCH",
+      token: "Bearer token-alice",
+      body: { username: "" },
+    });
+    expect(clearEmpty.status).toBe(200);
+    expect(clearEmpty.json.username).toBeNull();
+    expect((await api("/me", { token: "Bearer token-alice" })).json.username).toBeNull();
+
+    await api("/me", {
+      method: "PATCH",
+      token: "Bearer token-alice",
+      body: { username: "temp_name" },
+    });
+    const clearSpaces = await api("/me", {
+      method: "PATCH",
+      token: "Bearer token-alice",
+      body: { username: "   " },
+    });
+    expect(clearSpaces.status).toBe(200);
+    expect(clearSpaces.json.username).toBeNull();
+
+    // Clear with explicit null
+    await api("/me", {
+      method: "PATCH",
+      token: "Bearer token-alice",
+      body: { username: "temp_name_2" },
+    });
+    const clearNull = await api("/me", {
+      method: "PATCH",
+      token: "Bearer token-alice",
+      body: { username: null },
+    });
+    expect(clearNull.status).toBe(200);
+    expect(clearNull.json.username).toBeNull();
+    expect((await api("/me", { token: "Bearer token-alice" })).json.username).toBeNull();
+  });
+
+  it("supports strictly USDT-only /wallet/add, /wallet/send anytime, /wallet/transfers filtering, and blocks bonus withdrawal", async () => {
+    // Attempting to withdraw 10000 bonus immediately fails
+    const withdrawBonus = await api("/wallet/send", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { amount: 100 },
+    });
+    expect(withdrawBonus.status).toBe(400);
+    expect(String(withdrawBonus.json.error)).toBe(
+      "Insufficient withdrawable balance; bonus trading tokens cannot be transferred to wallet (only profits and added USDT)",
+    );
+
+    // Non-USDT assets rejected strictly on /wallet/add and /wallet/send
+    for (const badAsset of ["USDC", "SOL", "ETH", "usdt", "", null, 123]) {
+      const addBad = await api("/wallet/add", {
+        method: "POST",
+        token: "Bearer token-alice",
+        body: { amount: 1000, asset: badAsset },
+      });
+      expect(addBad.status).toBe(400);
+      expect(String(addBad.json.error)).toBe(
+        "Only USDT is supported; other assets cannot be added as trading tokens",
+      );
+
+      const sendBad = await api("/wallet/send", {
+        method: "POST",
+        token: "Bearer token-alice",
+        body: { amount: 100, asset: badAsset },
+      });
+      expect(sendBad.status).toBe(400);
+      expect(String(sendBad.json.error)).toBe(
+        "Only USDT is supported; other assets cannot be added as trading tokens",
+      );
+    }
+
+    // Invalid amounts rejected
+    for (const amount of [0, -100, 12.5, "100", null, MAX_POSTGRES_INT32 + 1]) {
+      expect(
+        (await api("/wallet/add", {
+          method: "POST",
+          token: "Bearer token-alice",
+          body: { amount, asset: "USDT" },
+        })).status,
+      ).toBe(400);
+    }
+
+    // Add 4000 USDT (explicit asset: "USDT") -> 1:1 tradeTokenBalance, bonusBalance unchanged, 100% withdrawable
+    const add1 = await api("/wallet/add", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { amount: 4000, asset: "USDT" },
+    });
+    expect(add1.status).toBe(200);
+    expect(add1.json.direction).toBe("DepositFromWallet");
+    expect(add1.json.asset).toBe("USDT");
+    expect(add1.json.amount).toBe(4000);
+    expect(add1.json.transfer).toMatchObject({
+      userId: "user-alice",
+      direction: "DepositFromWallet",
+      asset: "USDT",
+      amount: 4000,
+      walletAddress: "AliceWa11et1111111111111111111111111111111",
+    });
+    expect(add1.json.updatedUser).toEqual({
+      id: "user-alice",
+      address: "AliceWa11et1111111111111111111111111111111",
+      username: null,
+      tradeTokenBalance: 14000,
+      bonusBalance: 10000,
+      withdrawableBalance: 4000,
+      bonusGranted: true,
+    });
+
+    // Add 2500 USDT with omitted asset (defaults to "USDT")
+    const add2 = await api("/wallet/add", {
       method: "POST",
       token: "Bearer token-alice",
       body: { amount: 2500 },
     });
-    expect(conv2.status).toBe(200);
-    expect(conv2.json.direction).toBe("UsdtToTradeToken");
-    expect(conv2.json.updatedUser).toEqual({
-      id: "user-alice",
-      address: "AliceWa11et1111111111111111111111111111111",
-      usdtBalance: 3500,
-      tradeTokenBalance: 6500,
+    expect(add2.status).toBe(200);
+    expect(add2.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 16500,
+      bonusBalance: 10000,
+      withdrawableBalance: 6500,
     });
 
-    // 3. Open a market position (market is open & Alice holds resting order + shares)
-    await api("/split", {
+    // Open a bet on an open market (bonusBalance is spent first!)
+    const splitRes = await api("/split", {
       method: "POST",
       token: "Bearer token-alice",
-      body: { marketId: "market-open", amount: 10 },
+      body: { marketId: "market-open", amount: 10 }, // 1000 cents -> bonusBalance becomes 9000
     });
-    await api("/buy", {
+    expect(splitRes.status).toBe(200);
+    expect(splitRes.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 15500,
+      bonusBalance: 9000,
+      withdrawableBalance: 6500,
+    });
+
+    // Send 1500 USDT back to connected wallet DURING an open market (toAddress omitted -> defaults to req.user.address)
+    const send1 = await api("/wallet/send", {
       method: "POST",
       token: "Bearer token-alice",
-      body: { marketId: "market-open", amount: 5, price: 40, type: "Yes" },
+      body: { amount: 1500, asset: "USDT" },
     });
-    // Remaining tradeTokenBalance = 6500 - 1000 - 200 = 5300
+    expect(send1.status).toBe(200);
+    expect(send1.json.direction).toBe("WithdrawToWallet");
+    expect(send1.json.asset).toBe("USDT");
+    expect(send1.json.amount).toBe(1500);
+    expect(send1.json.transfer).toMatchObject({
+      userId: "user-alice",
+      direction: "WithdrawToWallet",
+      asset: "USDT",
+      amount: 1500,
+      walletAddress: "AliceWa11et1111111111111111111111111111111",
+    });
+    expect(send1.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 14000,
+      bonusBalance: 9000,
+      withdrawableBalance: 5000,
+    });
+    // Verify FOR UPDATE lock query was executed
+    expect(
+      rawQueries.some((q) => q.includes('"User"') && q.includes("FOR UPDATE")),
+    ).toBe(true);
 
-    // 4. Convert Trade Tokens back to USDT DURING open market via POST /convert/to-usdt
-    const conv3 = await api("/convert/to-usdt", {
+    // Send remaining 5000 to custom destination Solana address
+    const send2 = await api("/wallet/send", {
       method: "POST",
       token: "Bearer token-alice",
-      body: { amount: 1300 },
+      body: { amount: 5000, toAddress: "ExternalDestWallet111" },
     });
-    expect(conv3.status).toBe(200);
-    expect(conv3.json.direction).toBe("TradeTokenToUsdt");
-    expect(conv3.json.updatedUser).toEqual({
-      id: "user-alice",
-      address: "AliceWa11et1111111111111111111111111111111",
-      usdtBalance: 4800,
-      tradeTokenBalance: 4000,
+    expect(send2.status).toBe(200);
+    expect(send2.json.transfer).toMatchObject({
+      walletAddress: "ExternalDestWallet111",
+    });
+    expect(send2.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 9000,
+      bonusBalance: 9000,
+      withdrawableBalance: 0,
     });
 
-    // 5. Also convert via POST /convert with Prisma enum string "TradeTokenToUsdt" & "UsdtToTradeToken"
-    const conv4 = await api("/convert", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { direction: "TradeTokenToUsdt", amount: 500 },
-    });
-    expect(conv4.status).toBe(200);
-    expect((conv4.json.updatedUser as MockUser).usdtBalance).toBe(5300);
-    expect((conv4.json.updatedUser as MockUser).tradeTokenBalance).toBe(3500);
-
-    // Bob performs a conversion too to test per-user isolation in GET /conversions
-    const bobConv = await api("/convert", {
-      method: "POST",
-      token: "Bearer token-bob",
-      body: { direction: "UsdtToTradeToken", amount: 1000 },
-    });
-    expect(bobConv.status).toBe(200);
-
-    // GET /conversions returns Alice's 4 conversions newest-first, isolated from Bob's
-    const allAliceConversions = await api("/conversions", {
-      token: "Bearer token-alice",
-    });
-    expect(allAliceConversions.status).toBe(200);
-    const aliceList = allAliceConversions.json.conversions as MockTokenConversion[];
-    expect(aliceList).toHaveLength(4);
-    expect(aliceList.every((c) => c.userId === "user-alice")).toBe(true);
-    expect(aliceList.map((c) => c.amount)).toEqual([500, 1300, 2500, 4000]);
-    expect(allAliceConversions.json.pagination).toEqual({ limit: 50, offset: 0 });
-
-    // Filtered & paginated GET /conversions
-    const filteredToTokens = await api(
-      "/conversions?direction=usdt_to_token&limit=1&offset=1",
-      { token: "Bearer token-alice" },
-    );
-    expect(filteredToTokens.status).toBe(200);
-    expect(filteredToTokens.json.pagination).toEqual({ limit: 1, offset: 1 });
-    expect((filteredToTokens.json.conversions as MockTokenConversion[])[0]?.amount).toBe(
-      4000,
-    );
-
-    const filteredToUsdt = await api(
-      "/conversions?direction=TradeTokenToUsdt",
-      { token: "Bearer token-alice" },
-    );
-    expect(filteredToUsdt.status).toBe(200);
+    // Any further withdrawal fails
     expect(
-      (filteredToUsdt.json.conversions as MockTokenConversion[]).map((c) => c.amount),
-    ).toEqual([500, 1300]);
-
-    // Invalid GET /conversions query parameters rejected
-    expect(
-      (await api("/conversions?direction=bogus", { token: "Bearer token-alice" }))
-        .status,
-    ).toBe(400);
-    expect(
-      (await api("/conversions?limit=0", { token: "Bearer token-alice" })).status,
-    ).toBe(400);
-    expect(
-      (await api("/conversions?limit=101", { token: "Bearer token-alice" }))
-        .status,
-    ).toBe(400);
-    expect(
-      (await api("/conversions?offset=-1", { token: "Bearer token-alice" })).status,
-    ).toBe(400);
-
-    // Cancel & merge return trade tokens into tradeTokenBalance, then convert everything back to USDT
-    const bidId = dbState.orders.find((o) => o.orderType === "Buy")?.id;
-    expect(bidId).toBeTruthy();
-    await api("/cancel", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { marketId: "market-open", orderId: bidId },
-    });
-    await api("/merge", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { marketId: "market-open", amount: 10 },
-    });
-    expect(totalSystemCollateral()).toBe(initialSystemTotal);
-  });
-
-  it("enforces conversion edge cases: invalid inputs, int32 overflow rollback, insufficient funds, and double-conversion races", async () => {
-    // Invalid amounts & directions
-    for (const amount of [0, -100, 12.5, "100", null, MAX_POSTGRES_INT32 + 1]) {
-      expect(
-        (await api("/convert/to-tokens", {
-          method: "POST",
-          token: "Bearer token-alice",
-          body: { amount },
-        })).status,
-      ).toBe(400);
-    }
-
-    for (const direction of [undefined, null, "", "usdt_to_eth", 123]) {
-      expect(
-        (await api("/convert", {
-          method: "POST",
-          token: "Bearer token-alice",
-          body: { direction, amount: 100 },
-        })).status,
-      ).toBe(400);
-    }
-
-    // Insufficient USDT
-    expect(
-      (await api("/convert/to-tokens", {
-        method: "POST",
-        token: "Bearer token-alice",
-        body: { amount: 10001 },
-      })).status,
-    ).toBe(400);
-
-    // Insufficient trade tokens
-    expect(
-      (await api("/convert/to-usdt", {
+      (await api("/wallet/send", {
         method: "POST",
         token: "Bearer token-alice",
         body: { amount: 1 },
       })).status,
     ).toBe(400);
 
-    expect(dbState.tokenConversions).toHaveLength(0);
+    // Bob adds USDT to verify per-user transfer isolation
+    await api("/wallet/add", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { amount: 1000 },
+    });
 
-    // Int32 target balance overflow rolls back source debit cleanly (USDT -> Trade Tokens)
-    dbState.users[0]!.usdtBalance = 500;
+    // GET /wallet/transfers
+    const allTransfers = await api("/wallet/transfers", {
+      token: "Bearer token-alice",
+    });
+    expect(allTransfers.status).toBe(200);
+    const aliceList = allTransfers.json.transfers as MockWalletTransfer[];
+    expect(aliceList).toHaveLength(4);
+    expect(aliceList.every((t) => t.userId === "user-alice")).toBe(true);
+    expect(aliceList.map((t) => t.amount)).toEqual([5000, 1500, 2500, 4000]);
+    expect(allTransfers.json.pagination).toEqual({ limit: 50, offset: 0 });
+
+    const depositsOnly = await api(
+      "/wallet/transfers?direction=DepositFromWallet&limit=1&offset=1",
+      { token: "Bearer token-alice" },
+    );
+    expect(depositsOnly.status).toBe(200);
+    expect(
+      (depositsOnly.json.transfers as MockWalletTransfer[]).map((t) => t.amount),
+    ).toEqual([4000]);
+
+    const withdrawalsOnly = await api(
+      "/wallet/transfers?direction=WithdrawToWallet",
+      { token: "Bearer token-alice" },
+    );
+    expect(withdrawalsOnly.status).toBe(200);
+    expect(
+      (withdrawalsOnly.json.transfers as MockWalletTransfer[]).map((t) => t.amount),
+    ).toEqual([5000, 1500]);
+
+    // Invalid query params rejected
+    expect((await api("/wallet/transfers?direction=bogus", { token: "Bearer token-alice" })).status).toBe(400);
+    expect((await api("/wallet/transfers?limit=0", { token: "Bearer token-alice" })).status).toBe(400);
+    expect((await api("/wallet/transfers?limit=101", { token: "Bearer token-alice" })).status).toBe(400);
+    expect((await api("/wallet/transfers?offset=-1", { token: "Bearer token-alice" })).status).toBe(400);
+
+    // Int32 overflow check on /wallet/add
     dbState.users[0]!.tradeTokenBalance = MAX_POSTGRES_INT32;
-    const overflowTokens = await api("/convert/to-tokens", {
+    const overflowAdd = await api("/wallet/add", {
       method: "POST",
       token: "Bearer token-alice",
       body: { amount: 1 },
     });
-    expect(overflowTokens.status).toBe(400);
-    expect(String(overflowTokens.json.error)).toContain("maximum integer limit");
-    expect(dbState.users[0]?.usdtBalance).toBe(500);
-    expect(dbState.users[0]?.tradeTokenBalance).toBe(MAX_POSTGRES_INT32);
-    expect(dbState.tokenConversions).toHaveLength(0);
-
-    // Int32 target balance overflow rolls back source debit cleanly (Trade Tokens -> USDT)
-    dbState.users[0]!.usdtBalance = MAX_POSTGRES_INT32;
-    dbState.users[0]!.tradeTokenBalance = 500;
-    const overflowUsdt = await api("/convert/to-usdt", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { amount: 1 },
-    });
-    expect(overflowUsdt.status).toBe(400);
-    expect(String(overflowUsdt.json.error)).toContain("maximum integer limit");
-    expect(dbState.users[0]?.usdtBalance).toBe(MAX_POSTGRES_INT32);
-    expect(dbState.users[0]?.tradeTokenBalance).toBe(500);
-    expect(dbState.tokenConversions).toHaveLength(0);
-
-    // Concurrent double-conversion race condition (USDT -> Trade Tokens)
-    dbState.users[0]!.usdtBalance = 5000;
-    dbState.users[0]!.tradeTokenBalance = 0;
-
-    const [t1, t2] = await Promise.all([
-      api("/convert/to-tokens", {
-        method: "POST",
-        token: "Bearer token-alice",
-        body: { amount: 3000 },
-      }),
-      api("/convert/to-tokens", {
-        method: "POST",
-        token: "Bearer token-alice",
-        body: { amount: 3000 },
-      }),
-    ]);
-    expect([t1.status, t2.status].sort()).toEqual([200, 400]);
-    expect(dbState.users[0]?.usdtBalance).toBe(2000);
-    expect(dbState.users[0]?.tradeTokenBalance).toBe(3000);
-    expect(dbState.tokenConversions).toHaveLength(1);
-
-    // Concurrent double-conversion race condition (Trade Tokens -> USDT)
-    const [u1, u2] = await Promise.all([
-      api("/convert/to-usdt", {
-        method: "POST",
-        token: "Bearer token-alice",
-        body: { amount: 2000 },
-      }),
-      api("/convert/to-usdt", {
-        method: "POST",
-        token: "Bearer token-alice",
-        body: { amount: 2000 },
-      }),
-    ]);
-    expect([u1.status, u2.status].sort()).toEqual([200, 400]);
-    expect(dbState.users[0]?.usdtBalance).toBe(4000);
-    expect(dbState.users[0]?.tradeTokenBalance).toBe(1000);
-    expect(dbState.tokenConversions).toHaveLength(2);
+    expect(overflowAdd.status).toBe(400);
+    expect(String(overflowAdd.json.error)).toContain("maximum integer limit");
   });
 
-  it("supports split and merge using tradeTokenBalance only (leaving usdtBalance untouched) with edge-case checks", async () => {
-    // Convert Alice's 10000 USDT -> 10000 Trade Tokens
-    await api("/convert/to-tokens", {
+  it("prevents concurrent withdrawal race condition on POST /wallet/send", async () => {
+    await api("/wallet/add", {
       method: "POST",
       token: "Bearer token-alice",
-      body: { amount: 10000 },
+      body: { amount: 3000 },
     });
 
-    // Invalid amounts
+    const [w1, w2] = await Promise.all([
+      api("/wallet/send", {
+        method: "POST",
+        token: "Bearer token-alice",
+        body: { amount: 2000 },
+      }),
+      api("/wallet/send", {
+        method: "POST",
+        token: "Bearer token-alice",
+        body: { amount: 2000 },
+      }),
+    ]);
+
+    expect([w1.status, w2.status].sort()).toEqual([200, 400]);
+    expect(dbState.users[0]?.tradeTokenBalance).toBe(11000);
+    expect(dbState.users[0]?.bonusBalance).toBe(10000);
+    expect(
+      dbState.walletTransfers.filter(
+        (t) => t.userId === "user-alice" && t.direction === "WithdrawToWallet",
+      ),
+    ).toHaveLength(1);
+  });
+
+  it("blocks bonus laundering via buy+cancel, split+merge, split+redeem, and break-even buy+sell", async () => {
+    // 1. Buy + Cancel (full resting bid) -> restores bonusBalance, withdrawableBalance stays 0
+    const restingBuy = await api("/buy", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 50, price: 60, type: "Yes" },
+    });
+    expect(restingBuy.status).toBe(200);
+    expect(restingBuy.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 7000,
+      bonusBalance: 7000,
+      withdrawableBalance: 0,
+    });
+    const bidOrderId = (restingBuy.json.orderHistory as MockOrder).id;
+
+    const cancelBid = await api("/cancel", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", orderId: bidOrderId },
+    });
+    expect(cancelBid.status).toBe(200);
+    expect(cancelBid.json.refundedTokens).toBe(3000);
+    expect(cancelBid.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+    });
+
+    // 2. Split + Merge -> restores bonusBalance (5000 + 5000 = 10000), withdrawableBalance stays 0
+    const splitRes = await api("/split", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 100 }, // 10000 cents
+    });
+    expect(splitRes.status).toBe(200);
+    expect(splitRes.json.yesPosition).toMatchObject({ qty: 100, bonusCost: 5000 });
+    expect(splitRes.json.noPosition).toMatchObject({ qty: 100, bonusCost: 5000 });
+    expect(splitRes.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 0,
+      bonusBalance: 0,
+      withdrawableBalance: 0,
+    });
+
+    const mergeRes = await api("/merge", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 100 },
+    });
+    expect(mergeRes.status).toBe(200);
+    expect(mergeRes.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+    });
+
+    // 3. Break-even Buy + Sell (both taker sell into resting bid AND maker resting ask filled by buyer)
+    // Bob splits 50 pairs (Yes.bonusCost=2500, No.bonusCost=2500), sells 50 Yes @ 50 (rests as ask with bonusCost=2500)
+    await api("/split", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 50 },
+    });
+    const bobAsk = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 50, price: 50, type: "Yes" },
+    });
+    expect(bobAsk.status).toBe(200);
+
+    // Alice places Buy 50 Yes @ 70 -> fills Bob's ask @ 50 (actualCost 2500, price improvement refund 1000 -> bonusBalance!)
+    const aliceBuy = await api("/buy", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 50, price: 70, type: "Yes" },
+    });
+    expect(aliceBuy.status).toBe(200);
+    expect(aliceBuy.json.actualCost).toBe(2500);
+    expect(aliceBuy.json.refund).toBe(1000);
+    expect(aliceBuy.json.position).toMatchObject({ qty: 50, bonusCost: 2500 });
+    expect(aliceBuy.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 7500,
+      bonusBalance: 7500,
+      withdrawableBalance: 0,
+    });
+    // Bob's resting ask was break-even (2500 proceeds == 2500 bonusCost), so Bob's withdrawableBalance stays 0!
+    expect(dbState.users[1]).toMatchObject({
+      tradeTokenBalance: 7500,
+      bonusBalance: 7500,
+    });
+
+    // Now Bob places a bid for 50 Yes @ 50, and Alice sells her 50 Yes @ 50 (break-even taker sell)
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 50, price: 50, type: "Yes" },
+    });
+    const aliceBreakEvenSell = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 50, price: 50, type: "Yes" },
+    });
+    expect(aliceBreakEvenSell.status).toBe(200);
+    expect(aliceBreakEvenSell.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+    });
+
+    // Still cannot withdraw anything
+    expect(
+      (await api("/wallet/send", {
+        method: "POST",
+        token: "Bearer token-alice",
+        body: { amount: 1 },
+      })).status,
+    ).toBe(400);
+
+    // 4. Split + hold both sides + Resolve + Redeem -> CANNOT launder 50% of bonus!
+    const split2 = await api("/split", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 100 },
+    });
+    expect(split2.status).toBe(200);
+
+    await api(`/markets/market-open/resolve`, {
+      method: "POST",
+      token: "Bearer token-admin",
+      body: { resolution: "Yes" },
+    });
+
+    const redeemPaired = await api("/redeem", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open" },
+    });
+    expect(redeemPaired.status).toBe(200);
+    expect(redeemPaired.json.payout).toBe(10000);
+    expect(redeemPaired.json.updatedUser).toEqual({
+      id: "user-alice",
+      address: "AliceWa11et1111111111111111111111111111111",
+      username: null,
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+      bonusGranted: true,
+    });
+  });
+
+  it("allows withdrawing exact profit after winning /redeem and profitable /sell, and preserves added USDT if bonus bet loses", async () => {
+    // Part A: Profitable /sell (taker sell AND maker resting ask filled)
+    const m1 = (
+      await api("/markets", {
+        method: "POST",
+        token: "Bearer token-admin",
+        body: { name: "Profit Sell Market", description: "Test sell profit" },
+      })
+    ).json.market as MockMarket;
+
+    // Bob deposits 10000 extra USDT so he has liquidity to trade against Alice
+    await api("/wallet/add", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { amount: 10000 },
+    });
+    await api("/split", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m1.id, amount: 100 },
+    });
+    // Bob sells 100 Yes @ 40 (Bob's bonusCost was 5000, sells for 4000 -> no profit for Bob)
+    await api("/sell", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m1.id, amount: 100, price: 40, type: "Yes" },
+    });
+
+    // Alice buys 100 Yes @ 40 using 4000 bonus (T=6000, B=6000, W=0; Yes.bonusCost=4000)
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m1.id, amount: 100, price: 40, type: "Yes" },
+    });
+    expect(dbState.users[0]).toMatchObject({
+      tradeTokenBalance: 6000,
+      bonusBalance: 6000,
+    });
+
+    // Bob bids 50 Yes @ 65, Alice sells 50 Yes @ 65 -> proceeds 3250, bonusCost 2000 -> profit 1250!
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m1.id, amount: 50, price: 65, type: "Yes" },
+    });
+    const aliceSellProfit = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m1.id, amount: 50, price: 65, type: "Yes" },
+    });
+    expect(aliceSellProfit.status).toBe(200);
+    expect(aliceSellProfit.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 9250,
+      bonusBalance: 8000,
+      withdrawableBalance: 1250,
+    });
+
+    // Alice withdraws her exact 1250 profit via /wallet/send
+    const withdrawSellProfit = await api("/wallet/send", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { amount: 1250 },
+    });
+    expect(withdrawSellProfit.status).toBe(200);
+    expect(withdrawSellProfit.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 8000,
+      bonusBalance: 8000,
+      withdrawableBalance: 0,
+    });
+
+    // Part B: Alice holds remaining 50 Yes (bonusCost 2000) -> market resolves Yes -> /redeem gives 5000 payout (profit 3000!)
+    await api(`/markets/${m1.id}/resolve`, {
+      method: "POST",
+      token: "Bearer token-admin",
+      body: { resolution: "Yes" },
+    });
+    const aliceRedeem = await api("/redeem", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m1.id },
+    });
+    expect(aliceRedeem.status).toBe(200);
+    expect(aliceRedeem.json.payout).toBe(5000);
+    expect(aliceRedeem.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 13000,
+      bonusBalance: 10000,
+      withdrawableBalance: 3000,
+    });
+
+    // Withdraw exact 3000 profit; trying 3001 fails
+    expect(
+      (await api("/wallet/send", {
+        method: "POST",
+        token: "Bearer token-alice",
+        body: { amount: 3001 },
+      })).status,
+    ).toBe(400);
+    const withdrawRedeemProfit = await api("/wallet/send", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { amount: 3000 },
+    });
+    expect(withdrawRedeemProfit.status).toBe(200);
+    expect(withdrawRedeemProfit.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+    });
+
+    // Part C: Losing a bonus bet does NOT consume separately added user USDT!
+    const m2 = (
+      await api("/markets", {
+        method: "POST",
+        token: "Bearer token-admin",
+        body: { name: "Loss Isolation Market", description: "Test losing bonus" },
+      })
+    ).json.market as MockMarket;
+
+    // Alice adds 5000 USDT -> T=15000, B=10000, W=5000
+    await api("/wallet/add", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { amount: 5000 },
+    });
+
+    // Bob splits 200 pairs and sells 200 Yes @ 50 (10000 cents)
+    await api("/wallet/add", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { amount: 20000 },
+    });
+    await api("/split", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m2.id, amount: 200 },
+    });
+    await api("/sell", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m2.id, amount: 200, price: 50, type: "Yes" },
+    });
+
+    // Alice buys 200 Yes @ 50 (10000 cents) -> bonusBalance spent FIRST (T=5000, B=0, W=5000!)
+    const aliceLosingBuy = await api("/buy", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2.id, amount: 200, price: 50, type: "Yes" },
+    });
+    expect(aliceLosingBuy.status).toBe(200);
+    expect(aliceLosingBuy.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 5000,
+      bonusBalance: 0,
+      withdrawableBalance: 5000,
+    });
+
+    // Market resolves No -> Alice's Yes bet loses completely
+    await api(`/markets/${m2.id}/resolve`, {
+      method: "POST",
+      token: "Bearer token-admin",
+      body: { resolution: "No" },
+    });
+
+    // Alice can STILL withdraw all 5000 of her added USDT!
+    const withdrawAddedUsdt = await api("/wallet/send", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { amount: 5000 },
+    });
+    expect(withdrawAddedUsdt.status).toBe(200);
+    expect(withdrawAddedUsdt.json.updatedUser).toEqual({
+      id: "user-alice",
+      address: "AliceWa11et1111111111111111111111111111111",
+      username: null,
+      tradeTokenBalance: 0,
+      bonusBalance: 0,
+      withdrawableBalance: 0,
+      bonusGranted: true,
+    });
+  });
+
+  it("validates split/merge bounds, buy/sell price bounds (1..99), self-trade rollback, and resolve bonus restoration", async () => {
+    const initialTokens = totalUserTradeTokens();
+
+    // Invalid split/merge inputs
     expect(
       (await api("/split", {
         method: "POST",
@@ -1345,8 +1851,6 @@ describe("Backend API", () => {
         body: { marketId: "market-open", amount: 30_000_000 },
       })).status,
     ).toBe(400);
-
-    // Split on resolved market rejected
     expect(
       (await api("/split", {
         method: "POST",
@@ -1354,8 +1858,6 @@ describe("Backend API", () => {
         body: { marketId: "market-closed", amount: 5 },
       })).status,
     ).toBe(400);
-
-    // Insufficient trade tokens for 101 pairs (10100 > 10000)
     expect(
       (await api("/split", {
         method: "POST",
@@ -1363,55 +1865,6 @@ describe("Backend API", () => {
         body: { marketId: "market-open", amount: 101 },
       })).status,
     ).toBe(400);
-
-    // Valid split of 20 pairs (2000 trade tokens)
-    const splitRes = await api("/split", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { marketId: "market-open", amount: 20 },
-    });
-    expect(splitRes.status).toBe(200);
-    expect((splitRes.json.updatedUser as MockUser).usdtBalance).toBe(0);
-    expect((splitRes.json.updatedUser as MockUser).tradeTokenBalance).toBe(8000);
-    expect((splitRes.json.yesPosition as MockPosition).qty).toBe(20);
-    expect((splitRes.json.noPosition as MockPosition).qty).toBe(20);
-    expect((splitRes.json.market as MockMarket).totalQty).toBe(20);
-
-    // Merge too many shares rejected and rolls back cleanly
-    const overMerge = await api("/merge", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { marketId: "market-open", amount: 25 },
-    });
-    expect(overMerge.status).toBe(400);
-    expect(dbState.users[0]?.tradeTokenBalance).toBe(8000);
-
-    // Valid merge of 8 pairs -> proceeds go to tradeTokenBalance (+800), NOT usdtBalance
-    const mergeRes = await api("/merge", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { marketId: "market-open", amount: 8 },
-    });
-    expect(mergeRes.status).toBe(200);
-    expect((mergeRes.json.updatedUser as MockUser).usdtBalance).toBe(0);
-    expect((mergeRes.json.updatedUser as MockUser).tradeTokenBalance).toBe(8800);
-    expect((mergeRes.json.yesPosition as MockPosition).qty).toBe(12);
-    expect((mergeRes.json.noPosition as MockPosition).qty).toBe(12);
-    expect((mergeRes.json.market as MockMarket).totalQty).toBe(12);
-  });
-
-  it("validates buy/sell price bounds (1..99), matching, price improvement, self-trade rollback, and cancel into tradeTokenBalance", async () => {
-    // Convert Alice & Bob USDT -> Trade Tokens
-    await api("/convert/to-tokens", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { amount: 10000 },
-    });
-    await api("/convert/to-tokens", {
-      method: "POST",
-      token: "Bearer token-bob",
-      body: { amount: 10000 },
-    });
 
     // Price boundary checks
     expect(
@@ -1436,41 +1889,27 @@ describe("Backend API", () => {
       })).status,
     ).toBe(400);
 
-    // Sell requires explicit side and rejects insufficient shares
-    expect(
-      (await api("/sell", {
-        method: "POST",
-        token: "Bearer token-alice",
-        body: { marketId: "market-open", amount: 5, price: 60 },
-      })).status,
-    ).toBe(400);
-    expect(
-      (await api("/sell", {
-        method: "POST",
-        token: "Bearer token-alice",
-        body: { marketId: "market-open", amount: 5, price: 60, type: "Yes" },
-      })).status,
-    ).toBe(400);
-
-    // Alice splits 10 pairs -> 10 Yes, 10 No, tradeTokenBalance 9000
+    // Alice splits 10 pairs -> 10 Yes (bonusCost 500), 10 No (bonusCost 500)
     await api("/split", {
       method: "POST",
       token: "Bearer token-alice",
       body: { marketId: "market-open", amount: 10 },
     });
 
-    // Alice places resting Sell 6 Yes @ 60 (4 Yes left available)
+    // Alice places resting Sell 6 Yes @ 60 (bonusCost = 300 on ask, 200 left on 4 Yes)
     const sellAsk = await api("/sell", {
       method: "POST",
       token: "Bearer token-alice",
       body: { marketId: "market-open", amount: 6, price: 60, type: "Yes" },
     });
     expect(sellAsk.status).toBe(200);
-    expect(sellAsk.json.status).toBe("Open");
-    expect((sellAsk.json.updatedPosition as MockPosition).qty).toBe(4);
+    expect(sellAsk.json.updatedPosition).toMatchObject({
+      qty: 4,
+      bonusCost: 200,
+    });
     const aliceAskId = (sellAsk.json.orderHistory as MockOrder).id;
 
-    // Alice tries to cross her own ask -> 400 and rolls back tradeTokenBalance escrow!
+    // Self-trade rejected and rolls back balances cleanly
     const selfTrade = await api("/buy", {
       method: "POST",
       token: "Bearer token-alice",
@@ -1478,257 +1917,83 @@ describe("Backend API", () => {
     });
     expect(selfTrade.status).toBe(400);
     expect(dbState.users[0]?.tradeTokenBalance).toBe(9000);
-    expect(dbState.users[0]?.usdtBalance).toBe(0);
+    expect(dbState.users[0]?.bonusBalance).toBe(9000);
 
-    // Bob places Buy 10 Yes @ 70 -> fills 6 against Alice @ 60 (price improvement refund 60!), rests 4 @ 70
-    const bobBuy = await api("/buy", {
-      method: "POST",
-      token: "Bearer token-bob",
-      body: { marketId: "market-open", amount: 10, price: 70, type: "Yes" },
-    });
-    expect(bobBuy.status).toBe(200);
-    expect(bobBuy.json.status).toBe("Partial");
-    expect(bobBuy.json.filledQty).toBe(6);
-    expect(bobBuy.json.remainingQty).toBe(4);
-    expect(bobBuy.json.actualCost).toBe(360);
-    expect(bobBuy.json.refund).toBe(60);
-    // Bob started with 10000 trade tokens: paid 360 + 280 escrowed = 9360 tradeTokenBalance, 0 usdtBalance
-    expect((bobBuy.json.updatedUser as MockUser).usdtBalance).toBe(0);
-    expect((bobBuy.json.updatedUser as MockUser).tradeTokenBalance).toBe(9360);
-    expect((bobBuy.json.position as MockPosition).qty).toBe(6);
-    // Alice received 360 from /sell fill into tradeTokenBalance -> 9360, usdtBalance stays 0
-    expect(dbState.users[0]?.tradeTokenBalance).toBe(9360);
-    expect(dbState.users[0]?.usdtBalance).toBe(0);
-
-    // Alice's ask order history should now be Filled
-    const aliceHistory = await api("/history?orderType=Sell", {
-      token: "Bearer token-alice",
-    });
-    expect((aliceHistory.json.orders as MockOrder[])[0]?.status).toBe("Filled");
-    expect((aliceHistory.json.orders as MockOrder[])[0]?.filledQty).toBe(6);
-    expect(aliceAskId).toBeTruthy();
-
-    // Alice cannot cancel Bob's resting bid -> 403
-    const bobBidId = (bobBuy.json.orderHistory as MockOrder).id;
-    const stealCancel = await api("/cancel", {
+    // Cancel and re-check ask restoration: Alice cancels 6 Yes @ 60 -> restores 6 Yes + bonusCost 300 (= 500 total)
+    const cancelAliceAsk = await api("/cancel", {
       method: "POST",
       token: "Bearer token-alice",
-      body: { marketId: "market-open", orderId: bobBidId },
+      body: { marketId: "market-open", orderId: aliceAskId },
     });
-    expect(stealCancel.status).toBe(403);
-
-    // Bob cancels remaining 4 @ 70 -> refunds 280 trade tokens into tradeTokenBalance -> 9640
-    const bobCancel = await api("/cancel", {
-      method: "POST",
-      token: "Bearer token-bob",
-      body: { marketId: "market-open", orderId: bobBidId },
-    });
-    expect(bobCancel.status).toBe(200);
-    expect(bobCancel.json.refundedTokens).toBe(280);
-    expect((bobCancel.json.updatedUser as MockUser).usdtBalance).toBe(0);
-    expect((bobCancel.json.updatedUser as MockUser).tradeTokenBalance).toBe(9640);
-
-    // Cancelling same order again -> 404
-    const doubleCancel = await api("/cancel", {
-      method: "POST",
-      token: "Bearer token-bob",
-      body: { marketId: "market-open", orderId: bobBidId },
-    });
-    expect(doubleCancel.status).toBe(404);
-  });
-
-  it("handles market creation, resolution, redeem into tradeTokenBalance, post-settlement USDT conversion, and exact balance conservation", async () => {
-    const initialTotalAllUsers = totalSystemCollateral();
-
-    // Alice & Bob each convert 10000 USDT -> 10000 Trade Tokens
-    await api("/convert/to-tokens", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { amount: 10000 },
-    });
-    await api("/convert/to-tokens", {
-      method: "POST",
-      token: "Bearer token-bob",
-      body: { amount: 10000 },
-    });
-
-    // Non-admin Alice is rejected with 403 on market creation
-    const deniedCreate = await api("/markets", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: {
-        name: "Unauthorized market",
-        description: "Should fail",
-      },
-    });
-    expect(deniedCreate.status).toBe(403);
-
-    // Admin creates a new market using name + description (resolutionDescription defaults to description)
-    const createRes = await api("/markets", {
-      method: "POST",
-      token: "Bearer token-admin",
-      body: {
-        name: "ETH > $5k?",
-        description: "Ethereum price target",
-      },
-    });
-    expect(createRes.status).toBe(201);
-    const createdMarket = createRes.json.market as MockMarket;
-    expect(createdMarket.title).toBe("ETH > $5k?");
-    expect(createdMarket.resolutionDescription).toBe("Ethereum price target");
-    const marketId = createdMarket.id;
-
-    // Also verify ADMIN_SECRET x-admin-key and whitespace resolutionDescription fallback
-    process.env.ADMIN_SECRET = "market-secret";
-    const keyCreateRes = await api("/markets", {
-      method: "POST",
-      token: "Bearer token-bob",
-      adminKey: "market-secret",
-      body: {
-        title: "Fed rate cut?",
-        description: "FOMC Q4 decision",
-        resolutionDescription: "   ",
-      },
-    });
-    expect(keyCreateRes.status).toBe(201);
-    expect((keyCreateRes.json.market as MockMarket).resolutionDescription).toBe(
-      "FOMC Q4 decision",
-    );
-
-    // Alice splits 10 pairs (-1000 -> 9000 trade tokens), sells 5 Yes @ 55 (filled)
-    await api("/split", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { marketId, amount: 10 },
-    });
-    await api("/sell", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { marketId, amount: 5, price: 55, type: "Yes" },
-    });
-    // Bob buys 5 Yes @ 55 (-275 -> 9725 trade tokens; Alice gets +275 -> 9275 trade tokens)
-    await api("/buy", {
-      method: "POST",
-      token: "Bearer token-bob",
-      body: { marketId, amount: 5, price: 55, type: "Yes" },
-    });
-    // Alice places resting Sell 5 Yes @ 80 (5 Yes escrowed), Bob places resting Buy 2 No @ 30 (60 trade tokens escrowed)
-    await api("/sell", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { marketId, amount: 5, price: 80, type: "Yes" },
-    });
-    await api("/buy", {
-      method: "POST",
-      token: "Bearer token-bob",
-      body: { marketId, amount: 2, price: 30, type: "No" },
-    });
-
-    // Cannot redeem before resolution
+    expect(cancelAliceAsk.status).toBe(200);
+    expect(cancelAliceAsk.json.restoredShares).toBe(6);
     expect(
-      (await api("/redeem", {
+      dbState.positions.find(
+        (p) => p.userId === "user-alice" && p.marketId === "market-open" && p.type === "Yes",
+      ),
+    ).toMatchObject({ qty: 10, bonusCost: 500 });
+
+    // Re-place resting Sell 6 Yes @ 60 for resolve test
+    await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 6, price: 60, type: "Yes" },
+    });
+
+    // Bob places resting Bid 5 No @ 30 (150 bonusEscrowed)
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 5, price: 30, type: "No" },
+    });
+
+    // Non-admin Bob cannot create market
+    expect(
+      (await api("/markets", {
         method: "POST",
         token: "Bearer token-bob",
-        body: { marketId },
+        body: { name: "Denied", description: "Denied" },
       })).status,
-    ).toBe(400);
+    ).toBe(403);
 
-    // Non-creator, non-admin Bob cannot resolve market -> 403
+    // Non-creator, non-admin Bob cannot resolve market-open
     expect(
-      (await api(`/markets/${marketId}/resolve`, {
+      (await api("/markets/market-open/resolve", {
         method: "POST",
         token: "Bearer token-bob",
         body: { resolution: "Yes" },
       })).status,
     ).toBe(403);
 
-    // Admin resolves market to Yes -> auto-cancels Alice's resting ask (restores 5 Yes) and Bob's resting bid (refunds 60 trade tokens)
-    const resolveRes = await api(`/markets/${marketId}/resolve`, {
+    // Admin resolves market-open -> restores Alice's 6 Yes (bonusCost +300 -> 500) & Bob's 150 tokens + bonusBalance!
+    const resolveRes = await api("/markets/market-open/resolve", {
       method: "POST",
       token: "Bearer token-admin",
       body: { resolution: "Yes" },
     });
     expect(resolveRes.status).toBe(200);
     expect(resolveRes.json.cancelledOrdersCount).toBe(2);
-    expect(dbState.users[1]?.tradeTokenBalance).toBe(9725);
-    expect(dbState.users[1]?.usdtBalance).toBe(0);
+    expect(dbState.users[1]).toMatchObject({
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+    });
 
-    // Cannot resolve again -> 400
-    expect(
-      (await api(`/markets/${marketId}/resolve`, {
-        method: "POST",
-        token: "Bearer token-admin",
-        body: { resolution: "No" },
-      })).status,
-    ).toBe(400);
-
-    // Alice redeems her 5 restored Yes shares (+500 trade tokens, usdtBalance remains 0)
+    // Alice redeems her 10 Yes (bonusCost 500 + No bonusCost 500 = 1000 -> payout 1000, bonusRecovered 1000!)
     const aliceRedeem = await api("/redeem", {
       method: "POST",
       token: "Bearer token-alice",
-      body: { marketId },
+      body: { marketId: "market-open" },
     });
     expect(aliceRedeem.status).toBe(200);
-    expect(aliceRedeem.json.redeemedQty).toBe(5);
-    expect(aliceRedeem.json.payout).toBe(500);
-    expect((aliceRedeem.json.updatedUser as MockUser).usdtBalance).toBe(0);
-    expect((aliceRedeem.json.updatedUser as MockUser).tradeTokenBalance).toBe(9775);
-
-    // Bob redeems his 5 Yes shares (+500 trade tokens -> 10225, usdtBalance remains 0)
-    const bobRedeem = await api("/redeem", {
-      method: "POST",
-      token: "Bearer token-bob",
-      body: { marketId },
+    expect(aliceRedeem.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
     });
-    expect(bobRedeem.status).toBe(200);
-    expect(bobRedeem.json.redeemedQty).toBe(5);
-    expect(bobRedeem.json.payout).toBe(500);
-    expect((bobRedeem.json.updatedUser as MockUser).usdtBalance).toBe(0);
-    expect((bobRedeem.json.updatedUser as MockUser).tradeTokenBalance).toBe(10225);
-
-    // Double redeem rejected!
-    expect(
-      (await api("/redeem", {
-        method: "POST",
-        token: "Bearer token-bob",
-        body: { marketId },
-      })).status,
-    ).toBe(400);
-
-    // Both Alice & Bob convert all trade tokens (including Bob's +225 profit) back to USDT after settlement
-    const aliceCashOut = await api("/convert/to-usdt", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { amount: 9775 },
-    });
-    expect(aliceCashOut.status).toBe(200);
-    expect(aliceCashOut.json.updatedUser).toMatchObject({
-      usdtBalance: 9775,
-      tradeTokenBalance: 0,
-    });
-
-    const bobCashOut = await api("/convert/to-usdt", {
-      method: "POST",
-      token: "Bearer token-bob",
-      body: { amount: 10225 },
-    });
-    expect(bobCashOut.status).toBe(200);
-    expect(bobCashOut.json.updatedUser).toMatchObject({
-      usdtBalance: 10225,
-      tradeTokenBalance: 0,
-    });
-
-    // Exact collateral conservation across all users: sum(usdtBalance + tradeTokenBalance) is unchanged
-    expect(totalSystemCollateral()).toBe(initialTotalAllUsers);
+    expect(totalUserTradeTokens()).toBe(initialTokens);
   });
 
   it("prevents concurrent double-spend and double-fill race conditions", async () => {
-    // Alice converts 500 -> Trade Tokens, splits 5 pairs, and sells 5 Yes @ 50
-    await api("/convert/to-tokens", {
-      method: "POST",
-      token: "Bearer token-alice",
-      body: { amount: 500 },
-    });
     await api("/split", {
       method: "POST",
       token: "Bearer token-alice",
@@ -1740,10 +2005,9 @@ describe("Backend API", () => {
       body: { marketId: "market-open", amount: 5, price: 50, type: "Yes" },
     });
 
-    // Bob races two simultaneous Buy 5 Yes @ 50 orders; only 5 shares are in the ask book
-    // Give Bob only 300 trade tokens so he can afford at most 6 shares total across both requests
-    dbState.users[1]!.usdtBalance = 10000;
+    // Give Bob only 300 trade tokens (300 bonus) so he can afford at most one 5-share order (250 cents)
     dbState.users[1]!.tradeTokenBalance = 300;
+    dbState.users[1]!.bonusBalance = 300;
 
     const [r1, r2] = await Promise.all([
       api("/buy", {
@@ -1758,17 +2022,19 @@ describe("Backend API", () => {
       }),
     ]);
 
-    const statuses = [r1.status, r2.status].sort();
-    expect(statuses).toEqual([200, 400]);
+    expect([r1.status, r2.status].sort()).toEqual([200, 400]);
     expect(dbState.users[1]?.tradeTokenBalance).toBe(50);
-    expect(dbState.users[1]?.usdtBalance).toBe(10000);
+    expect(dbState.users[1]?.bonusBalance).toBe(50);
 
     // Check positions and history endpoints
     const posRes = await api("/position?marketId=market-open", {
       token: "Bearer token-bob",
     });
     expect(posRes.status).toBe(200);
-    expect((posRes.json.positions as MockPosition[])[0]?.qty).toBe(5);
+    expect((posRes.json.positions as MockPosition[])[0]).toMatchObject({
+      qty: 5,
+      bonusCost: 250,
+    });
 
     const histGet = await api("/history?limit=10&offset=0", {
       token: "Bearer token-bob",
@@ -1783,5 +2049,437 @@ describe("Backend API", () => {
     });
     expect(histPost.status).toBe(200);
     expect((histPost.json.orders as MockOrder[]).length).toBe(1);
+  });
+
+  it("tracks bonus across partial resting bid fills, profitable resting maker asks, and losing sells", async () => {
+    // Market A: Bob splits 20 pairs (Yes(20, 1000), No(20, 1000)), sells 6 Yes @ 40 (ask bonusCost=300)
+    await api("/split", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 20 },
+    });
+    await api("/sell", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 6, price: 40, type: "Yes" },
+    });
+
+    // Alice buys 10 Yes @ 70 -> 6 fill @ 40 (240 actual, 180 price-improvement refund), 4 rest @ 70 (280 bonusEscrowed)
+    const partialBuy = await api("/buy", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 10, price: 70, type: "Yes" },
+    });
+    expect(partialBuy.status).toBe(200);
+    expect(partialBuy.json.filledQty).toBe(6);
+    expect(partialBuy.json.remainingQty).toBe(4);
+    expect(partialBuy.json.refund).toBe(180);
+    expect(partialBuy.json.position).toMatchObject({ qty: 6, bonusCost: 240 });
+    expect(partialBuy.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 9480,
+      bonusBalance: 9480,
+      withdrawableBalance: 0,
+    });
+    const aliceBidId = (partialBuy.json.orderHistory as MockOrder).id;
+
+    // Bob sells 2 Yes into Alice's resting bid @ 70; Bob still holds 20 No (bonusCost 1060) in this market,
+    // so the +40 excess reclaims 40 from No.bonusCost (1060 -> 1020) and Bob gains 0 withdrawable while hedged
+    const bobPartialSell = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 2, price: 70, type: "Yes" },
+    });
+    expect(bobPartialSell.status).toBe(200);
+    expect(bobPartialSell.json.proceeds).toBe(140);
+    expect(bobPartialSell.json.updatedUser).toMatchObject({
+      withdrawableBalance: 0,
+    });
+    // Alice's Position(Yes) now has 6 + 2 = 8 shares with 240 + 140 = 380 bonusCost
+    const alicePos = dbState.positions.find(
+      (p) => p.userId === "user-alice" && p.marketId === "market-open" && p.type === "Yes",
+    );
+    expect(alicePos).toMatchObject({ qty: 8, bonusCost: 380 });
+
+    // Alice cancels the remaining 2 shares on her resting bid @ 70 -> restores 140 tokens & 140 bonusBalance
+    const cancelRest = await api("/cancel", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", orderId: aliceBidId },
+    });
+    expect(cancelRest.status).toBe(200);
+    expect(cancelRest.json.refundedTokens).toBe(140);
+    expect(cancelRest.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 9620,
+      bonusBalance: 9620,
+      withdrawableBalance: 0,
+    });
+
+    // Alice places a resting ask: Sell 4 Yes @ 80 (basis on 4 of 8 = 190, remaining 4 Yes have 190 bonusCost)
+    const aliceRestAsk = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 4, price: 80, type: "Yes" },
+    });
+    expect(aliceRestAsk.status).toBe(200);
+
+    // Bob buys 4 Yes @ 80 from Alice's resting ask -> Alice gets 320 proceeds, 190 bonus recovered, +130 withdrawable profit!
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 4, price: 80, type: "Yes" },
+    });
+    expect(dbState.users[0]).toMatchObject({
+      tradeTokenBalance: 9940,
+      bonusBalance: 9810,
+    });
+
+    // Alice sells her remaining 4 Yes (bonusCost 190) at a LOSS @ 20 (proceeds 80) -> recovers 80 into bonusBalance, withdrawable stays 130
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 4, price: 20, type: "Yes" },
+    });
+    const lossSell = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 4, price: 20, type: "Yes" },
+    });
+    expect(lossSell.status).toBe(200);
+    expect(lossSell.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 10020,
+      bonusBalance: 9890,
+      withdrawableBalance: 130,
+    });
+  });
+
+  it("blocks asymmetric split->sell, reverse sell/redeem, resting-ask, maker-fill, and partial split->sell->merge bonus laundering", async () => {
+    // Give Bob plenty of liquidity to act as counterparty across all markets
+    await api("/wallet/add", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { amount: 100000 },
+    });
+
+    // 1. Split 100 -> Sell 100 Yes @ 90 -> Sell 100 No @ 10 => W must stay 0!
+    const m1 = (
+      await api("/markets", {
+        method: "POST",
+        token: "Bearer token-admin",
+        body: { name: "Asymmetric Yes-First", description: "Case 1" },
+      })
+    ).json.market as MockMarket;
+
+    await api("/split", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m1.id, amount: 100 },
+    });
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m1.id, amount: 100, price: 90, type: "Yes" },
+    });
+    const sellYes90 = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m1.id, amount: 100, price: 90, type: "Yes" },
+    });
+    expect(sellYes90.status).toBe(200);
+    expect(sellYes90.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 9000,
+      bonusBalance: 9000,
+      withdrawableBalance: 0,
+    });
+
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m1.id, amount: 100, price: 10, type: "No" },
+    });
+    const sellNo10 = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m1.id, amount: 100, price: 10, type: "No" },
+    });
+    expect(sellNo10.status).toBe(200);
+    expect(sellNo10.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+    });
+
+    // 2a. Reverse order: Split 100 -> Sell 100 No @ 10 -> Sell 100 Yes @ 90 => W stays 0!
+    const m2 = (
+      await api("/markets", {
+        method: "POST",
+        token: "Bearer token-admin",
+        body: { name: "Asymmetric No-First", description: "Case 2a" },
+      })
+    ).json.market as MockMarket;
+
+    await api("/split", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2.id, amount: 100 },
+    });
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m2.id, amount: 100, price: 10, type: "No" },
+    });
+    const revSellNo10 = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2.id, amount: 100, price: 10, type: "No" },
+    });
+    expect(revSellNo10.status).toBe(200);
+    expect(revSellNo10.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 1000,
+      bonusBalance: 1000,
+      withdrawableBalance: 0,
+    });
+
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m2.id, amount: 100, price: 90, type: "Yes" },
+    });
+    const revSellYes90 = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2.id, amount: 100, price: 90, type: "Yes" },
+    });
+    expect(revSellYes90.status).toBe(200);
+    expect(revSellYes90.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+    });
+
+    // 2b. Reverse order + Redeem: Split 100 -> Sell 100 No @ 10 -> Resolve Yes -> Redeem 100 Yes => exact net profit 1000 (not 5000)!
+    const m2b = (
+      await api("/markets", {
+        method: "POST",
+        token: "Bearer token-admin",
+        body: { name: "Asymmetric No-Sell + Redeem", description: "Case 2b" },
+      })
+    ).json.market as MockMarket;
+
+    await api("/split", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2b.id, amount: 100 },
+    });
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m2b.id, amount: 100, price: 10, type: "No" },
+    });
+    await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2b.id, amount: 100, price: 10, type: "No" },
+    });
+    await api(`/markets/${m2b.id}/resolve`, {
+      method: "POST",
+      token: "Bearer token-admin",
+      body: { resolution: "Yes" },
+    });
+    const redeemYes = await api("/redeem", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2b.id },
+    });
+    expect(redeemYes.status).toBe(200);
+    expect(redeemYes.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 11000,
+      bonusBalance: 10000,
+      withdrawableBalance: 1000,
+    });
+
+    // Withdraw that 1000 profit so Alice is cleanly back at T=10000, B=10000, W=0 for Case 2c & 3
+    await api("/wallet/send", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { amount: 1000 },
+    });
+
+    // 2c. Resting ask bypass attempt (both taker sell AND maker ask fill):
+    // Split 100 -> place resting Sell 100 No @ 95 -> place resting Sell 100 Yes @ 90 -> Bob fills Yes @ 90 -> Cancel No ask -> Sell 100 No @ 10 => W stays 0!
+    const m2c = (
+      await api("/markets", {
+        method: "POST",
+        token: "Bearer token-admin",
+        body: { name: "Resting Ask Opposite Side", description: "Case 2c" },
+      })
+    ).json.market as MockMarket;
+
+    await api("/split", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2c.id, amount: 100 },
+    });
+    const restNoAsk = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2c.id, amount: 100, price: 95, type: "No" },
+    });
+    const noAskId = (restNoAsk.json.orderHistory as MockOrder).id;
+
+    await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2c.id, amount: 100, price: 90, type: "Yes" },
+    });
+    // Bob fills Alice's resting Yes ask @ 90 -> must reclaim 4000 from Alice's resting No ask in noOrderbook.asks!
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m2c.id, amount: 100, price: 90, type: "Yes" },
+    });
+    expect(dbState.users[0]).toMatchObject({
+      tradeTokenBalance: 9000,
+      bonusBalance: 9000,
+    });
+
+    // Alice cancels her resting No ask -> restores 100 No with bonusCost 1000 (not 5000!)
+    await api("/cancel", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2c.id, orderId: noAskId },
+    });
+    const aliceNoAfterCancel = dbState.positions.find(
+      (p) => p.userId === "user-alice" && p.marketId === m2c.id && p.type === "No",
+    );
+    expect(aliceNoAfterCancel).toMatchObject({ qty: 100, bonusCost: 1000 });
+
+    // Alice sells 100 No @ 10 -> T=10000, B=10000, W=0!
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m2c.id, amount: 100, price: 10, type: "No" },
+    });
+    const sellRestoredNo = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m2c.id, amount: 100, price: 10, type: "No" },
+    });
+    expect(sellRestoredNo.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+    });
+
+    // 3a. Partial Split-Sell-Merge: Split 100 -> Sell 50 Yes @ 90 -> Merge 50 -> Sell 50 No @ 10 => W stays 0 at every step!
+    const m3 = (
+      await api("/markets", {
+        method: "POST",
+        token: "Bearer token-admin",
+        body: { name: "Partial Split-Sell-Merge", description: "Case 3a" },
+      })
+    ).json.market as MockMarket;
+
+    await api("/split", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m3.id, amount: 100 },
+    });
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m3.id, amount: 50, price: 90, type: "Yes" },
+    });
+    const partialYesSell = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m3.id, amount: 50, price: 90, type: "Yes" },
+    });
+    expect(partialYesSell.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 4500,
+      bonusBalance: 4500,
+      withdrawableBalance: 0,
+    });
+
+    const partialMerge = await api("/merge", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m3.id, amount: 50 },
+    });
+    expect(partialMerge.status).toBe(200);
+    expect(partialMerge.json.noPosition).toMatchObject({ qty: 50, bonusCost: 500 });
+    expect(partialMerge.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 9500,
+      bonusBalance: 9500,
+      withdrawableBalance: 0,
+    });
+
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m3.id, amount: 50, price: 10, type: "No" },
+    });
+    const finalNoSell = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m3.id, amount: 50, price: 10, type: "No" },
+    });
+    expect(finalNoSell.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+    });
+
+    // 3b. Partial Split -> Sell 50 Yes @ 10 (shortfall) -> Merge 50 -> Sell 50 No @ 90 => W stays 0 at every step!
+    const m3b = (
+      await api("/markets", {
+        method: "POST",
+        token: "Bearer token-admin",
+        body: { name: "Partial Split-Loss-Merge", description: "Case 3b" },
+      })
+    ).json.market as MockMarket;
+
+    await api("/split", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m3b.id, amount: 100 },
+    });
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m3b.id, amount: 50, price: 10, type: "Yes" },
+    });
+    await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m3b.id, amount: 50, price: 10, type: "Yes" },
+    });
+    const mergeShortfall = await api("/merge", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m3b.id, amount: 50 },
+    });
+    expect(mergeShortfall.status).toBe(200);
+    expect(mergeShortfall.json.noPosition).toMatchObject({ qty: 50, bonusCost: 4500 });
+    expect(mergeShortfall.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 5500,
+      bonusBalance: 5500,
+      withdrawableBalance: 0,
+    });
+
+    await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: m3b.id, amount: 50, price: 90, type: "No" },
+    });
+    const finalHighNoSell = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: m3b.id, amount: 50, price: 90, type: "No" },
+    });
+    expect(finalHighNoSell.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 10000,
+      bonusBalance: 10000,
+      withdrawableBalance: 0,
+    });
   });
 });

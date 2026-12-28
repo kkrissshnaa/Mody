@@ -12,6 +12,7 @@ import {
   formatPercent,
   formatPriceCents,
   formatShares,
+  formatTokens,
   parseUsdToCents,
 } from "./format";
 
@@ -30,6 +31,18 @@ describe("formatCents", () => {
     assert.equal(formatCents(undefined), "—");
     assert.equal(formatCents(Number.NaN), "—");
     assert.equal(formatCents(Number.POSITIVE_INFINITY), "—");
+  });
+});
+
+describe("formatTokens", () => {
+  it("formats cent balances as 2-decimal Trading Token amounts", () => {
+    assert.equal(formatTokens(10000), "100.00");
+    assert.equal(formatTokens(1250), "12.50");
+    assert.equal(formatTokens(0), "0.00");
+    assert.equal(formatTokens(-0), "0.00");
+    assert.equal(formatTokens(100000), "1,000.00");
+    assert.equal(formatTokens(null), "—");
+    assert.equal(formatTokens(Number.NaN), "—");
   });
 });
 

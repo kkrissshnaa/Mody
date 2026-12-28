@@ -11,7 +11,6 @@ import {
 import type {
   BuyOrderPayload,
   CancelOrderPayload,
-  ConvertDirectionInput,
   Market,
   MarketOrderbookResponse,
   OrderHistoryItem,
@@ -20,6 +19,7 @@ import type {
   SellOrderPayload,
   SplitMergePayload,
 } from "../types/market";
+import type { WalletTransferTab } from "./WalletTransfer";
 
 export type TradeTab = "buy" | "sell" | "split" | "merge";
 
@@ -29,21 +29,24 @@ interface TradePanelProps {
   positions: Position[];
   openOrders: OrderHistoryItem[];
   tradeTokenBalance: number | null;
-  usdtBalance: number | null;
+  withdrawableBalance: number | null;
+  bonusBalance: number | null;
   isConnected: boolean;
   tab: TradeTab;
   side: PositionType;
+  amountInput: string;
   priceInput: string;
   onTabChange: (tab: TradeTab) => void;
   onSideChange: (side: PositionType) => void;
+  onAmountInputChange: (value: string) => void;
   onPriceInputChange: (value: string) => void;
   onSubmitBuy: (payload: BuyOrderPayload) => Promise<boolean>;
   onSubmitSell: (payload: SellOrderPayload) => Promise<boolean>;
   onSubmitSplit: (payload: SplitMergePayload) => Promise<boolean>;
   onSubmitMerge: (payload: SplitMergePayload) => Promise<boolean>;
   onCancelOrder: (payload: CancelOrderPayload) => Promise<void>;
-  onOpenConverter: (options?: {
-    direction?: ConvertDirectionInput;
+  onOpenUserWallet: (options?: {
+    tab?: WalletTransferTab;
     suggestedAmountCents?: number | null;
   }) => void;
   onConnect: () => void;
@@ -65,23 +68,25 @@ export function TradePanel({
   positions,
   openOrders,
   tradeTokenBalance,
-  usdtBalance,
+  withdrawableBalance,
+  bonusBalance,
   isConnected,
   tab,
   side,
+  amountInput,
   priceInput,
   onTabChange,
   onSideChange,
+  onAmountInputChange,
   onPriceInputChange,
   onSubmitBuy,
   onSubmitSell,
   onSubmitSplit,
   onSubmitMerge,
   onCancelOrder,
-  onOpenConverter,
+  onOpenUserWallet,
   onConnect,
 }: TradePanelProps) {
-  const [amountInput, setAmountInput] = useState("10");
   const [validationError, setValidationError] = useState<string | null>(null);
   const [submitting, setSubmitting] = useState(false);
   const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(
@@ -152,7 +157,6 @@ export function TradePanel({
     tradeTokenBalance !== null
       ? Math.max(1, requiredTradeTokens - tradeTokenBalance)
       : requiredTradeTokens;
-  const hasUsdtToConvert = usdtBalance !== null && usdtBalance > 0;
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
@@ -267,32 +271,28 @@ export function TradePanel({
             <div className="pm-stack-sm" style={{ gap: 6 }}>
               <div className="pm-ticket-balances">
                 <div className="pm-row-between text-xs tabular-nums">
-                  <span className="text-secondary">Trade Tokens (Trading)</span>
+                  <span className="text-secondary">
+                    Trading Tokens (Available)
+                  </span>
                   <strong className="text-ink">
                     {formatCents(tradeTokenBalance)}
                   </strong>
                 </div>
-                <div className="pm-row-between text-xs tabular-nums">
-                  <span className="text-muted">USDT Wallet</span>
-                  <span className="pm-row" style={{ gap: 6 }}>
-                    <span className="text-secondary font-medium">
-                      {formatCents(usdtBalance)}
-                    </span>
+                <div className="pm-row-between text-xs text-muted tabular-nums">
+                  <span>
+                    Transferable {formatCents(withdrawableBalance)} · Bonus{" "}
+                    {formatCents(bonusBalance)}
+                  </span>
+                  {(tab === "buy" || tab === "split") && (
                     <button
                       type="button"
                       className="pm-btn pm-btn--ghost pm-btn--xs"
                       style={{ height: 22, padding: "0 6px" }}
-                      onClick={() =>
-                        onOpenConverter({
-                          direction: hasUsdtToConvert
-                            ? "usdt_to_token"
-                            : "token_to_usdt",
-                        })
-                      }
+                      onClick={() => onOpenUserWallet({ tab: "add" })}
                     >
-                      Convert
+                      Add USDT
                     </button>
-                  </span>
+                  )}
                 </div>
               </div>
 
@@ -384,7 +384,7 @@ export function TradePanel({
                 value={amountInput}
                 onChange={(e) => {
                   setValidationError(null);
-                  setAmountInput(e.target.value);
+                  onAmountInputChange(e.target.value);
                 }}
               />
               <span className="pm-input-suffix">shares</span>
@@ -398,7 +398,7 @@ export function TradePanel({
                   className="pm-chip"
                   onClick={() => {
                     setValidationError(null);
-                    setAmountInput(String(chip));
+                    onAmountInputChange(String(chip));
                   }}
                 >
                   {chip}
@@ -410,7 +410,7 @@ export function TradePanel({
                   className="pm-chip"
                   onClick={() => {
                     setValidationError(null);
-                    setAmountInput(String(selectedSideShares));
+                    onAmountInputChange(String(selectedSideShares));
                   }}
                 >
                   Max ({formatShares(selectedSideShares)})
@@ -422,7 +422,7 @@ export function TradePanel({
                   className="pm-chip"
                   onClick={() => {
                     setValidationError(null);
-                    setAmountInput(String(mergeablePairs));
+                    onAmountInputChange(String(mergeablePairs));
                   }}
                 >
                   Max ({formatShares(mergeablePairs)})
@@ -509,7 +509,7 @@ export function TradePanel({
               <>
                 <div className="pm-summary-row">
                   <span className="pm-summary-label">
-                    Max Cost (Trade Tokens)
+                    Max Cost (Trading Tokens)
                   </span>
                   <span className="pm-summary-value">
                     {formatCents(orderCostCents)}
@@ -520,7 +520,7 @@ export function TradePanel({
                     Max Payout (if {side} wins)
                   </span>
                   <span className="pm-summary-value text-yes">
-                    {formatCents(maxPayoutCents)} Trade Tokens
+                    {formatCents(maxPayoutCents)} Trading Tokens
                   </span>
                 </div>
                 <div className="pm-summary-row">
@@ -536,7 +536,7 @@ export function TradePanel({
               <>
                 <div className="pm-summary-row">
                   <span className="pm-summary-label">
-                    Min Proceeds (Trade Tokens)
+                    Min Proceeds (Trading Tokens)
                   </span>
                   <span className="pm-summary-value">
                     {formatCents(orderCostCents)}
@@ -557,7 +557,7 @@ export function TradePanel({
               <>
                 <div className="pm-summary-row">
                   <span className="pm-summary-label">
-                    Trade Tokens Required ($1.00/pair)
+                    Trading Tokens Required ($1.00/pair)
                   </span>
                   <span className="pm-summary-value">
                     {formatCents(splitMergeCents)}
@@ -582,7 +582,7 @@ export function TradePanel({
                 </div>
                 <div className="pm-summary-row">
                   <span className="pm-summary-label">
-                    Trade Tokens Returned ($1.00/pair)
+                    Trading Tokens Returned ($1.00/pair)
                   </span>
                   <span className="pm-summary-value text-yes">
                     {formatCents(splitMergeCents)}
@@ -600,31 +600,24 @@ export function TradePanel({
               {insufficientBalanceForBuy || insufficientBalanceForSplit ? (
                 <>
                   <span>
-                    Required {formatCents(requiredTradeTokens)} exceeds Trade
-                    Token balance ({formatCents(tradeTokenBalance)}).
-                    {hasUsdtToConvert
-                      ? ` You have ${formatCents(usdtBalance)} USDT available to convert 1:1.`
-                      : ""}
+                    Required {formatCents(requiredTradeTokens)} exceeds your
+                    Trading Token balance ({formatCents(tradeTokenBalance)}).
+                    Add USDT (1:1) from your Solana wallet to cover this order.
                   </span>
-                  {hasUsdtToConvert && (
-                    <div>
-                      <button
-                        type="button"
-                        className="pm-btn pm-btn--secondary pm-btn--xs"
-                        onClick={() =>
-                          onOpenConverter({
-                            direction: "usdt_to_token",
-                            suggestedAmountCents: Math.min(
-                              usdtBalance,
-                              tokenShortfallCents,
-                            ),
-                          })
-                        }
-                      >
-                        Convert USDT to Trade Tokens
-                      </button>
-                    </div>
-                  )}
+                  <div>
+                    <button
+                      type="button"
+                      className="pm-btn pm-btn--secondary pm-btn--xs"
+                      onClick={() =>
+                        onOpenUserWallet({
+                          tab: "add",
+                          suggestedAmountCents: tokenShortfallCents,
+                        })
+                      }
+                    >
+                      Add USDT
+                    </button>
+                  </div>
                 </>
               ) : (
                 <span>

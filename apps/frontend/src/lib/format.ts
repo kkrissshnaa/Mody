@@ -9,6 +9,11 @@ const USD_FORMATTER = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 2,
 });
 
+const TOKEN_FORMATTER = new Intl.NumberFormat("en-US", {
+  minimumFractionDigits: 2,
+  maximumFractionDigits: 2,
+});
+
 const INTEGER_FORMATTER = new Intl.NumberFormat("en-US", {
   maximumFractionDigits: 0,
 });
@@ -28,6 +33,15 @@ export function formatCents(cents: number | null | undefined): string {
   }
   const normalizedCents = normalizeZero(Math.round(cents));
   return USD_FORMATTER.format(normalizeZero(normalizedCents / CENTS_PER_DOLLAR));
+}
+
+/** Formats integer cents as a Trading Token amount (100 cents = 1.00 Trading Token). */
+export function formatTokens(cents: number | null | undefined): string {
+  if (!isFiniteNumber(cents)) {
+    return "—";
+  }
+  const normalizedCents = normalizeZero(Math.round(cents));
+  return TOKEN_FORMATTER.format(normalizeZero(normalizedCents / CENTS_PER_DOLLAR));
 }
 
 /** Formats share price in cents (e.g., 65 -> "65¢"). */

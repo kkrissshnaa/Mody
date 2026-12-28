@@ -11,6 +11,8 @@ export interface OrderBookEntry {
   qty: number;
   originalQty: number;
   createdAt: string;
+  bonusEscrowed?: number;
+  bonusCost?: number;
 }
 
 export interface SideOrderbook {
@@ -37,6 +39,45 @@ export interface MatchFill {
   qty: number;
   price: number;
   makerRemainingQty: number;
+  makerBonusUsed?: number;
+}
+
+/** Computes a ceiling-rounded proportional slice of a bonus basis without integer overflow. */
+export function proportionalBonusSlice(
+  totalBonus: number,
+  sliceQty: number,
+  totalQty: number,
+): number {
+  if (totalBonus <= 0 || sliceQty <= 0 || totalQty <= 0) {
+    return 0;
+  }
+  if (sliceQty >= totalQty) {
+    return totalBonus;
+  }
+  const numerator =
+    BigInt(totalBonus) * BigInt(sliceQty) + BigInt(totalQty) - 1n;
+  const sliced = Number(numerator / BigInt(totalQty));
+  return Math.min(totalBonus, sliced);
+}
+
+/** Allocates bonus tokens spent on a buy across filled shares, resting bid escrow, and price-improvement refund. */
+export function allocateBuyBonus(params: {
+  bonusUsed: number;
+  actualCost: number;
+  remainingQty: number;
+  price: number;
+}): {
+  filledBonusCost: number;
+  restingBonusEscrowed: number;
+  bonusRefund: number;
+} {
+  const remainingEscrow = params.remainingQty * params.price;
+  const actualCommitted = params.actualCost + remainingEscrow;
+  const bonusCommitted = Math.min(params.bonusUsed, actualCommitted);
+  const bonusRefund = params.bonusUsed - bonusCommitted;
+  const filledBonusCost = Math.min(bonusCommitted, params.actualCost);
+  const restingBonusEscrowed = bonusCommitted - filledBonusCost;
+  return { filledBonusCost, restingBonusEscrowed, bonusRefund };
 }
 
 export class SelfTradeError extends Error {
@@ -84,7 +125,15 @@ function isValidEntry(raw: unknown): raw is OrderBookEntry {
     typeof candidate.originalQty === "number" &&
     Number.isInteger(candidate.originalQty) &&
     candidate.originalQty >= candidate.qty &&
-    typeof candidate.createdAt === "string"
+    typeof candidate.createdAt === "string" &&
+    (candidate.bonusEscrowed === undefined ||
+      (typeof candidate.bonusEscrowed === "number" &&
+        Number.isInteger(candidate.bonusEscrowed) &&
+        candidate.bonusEscrowed >= 0)) &&
+    (candidate.bonusCost === undefined ||
+      (typeof candidate.bonusCost === "number" &&
+        Number.isInteger(candidate.bonusCost) &&
+        candidate.bonusCost >= 0))
   );
 }
 
@@ -167,6 +216,10 @@ export function matchBuyOrder(
     const fillQty = Math.min(remainingQty, ask.qty);
     const fillPrice = ask.price;
     const leftoverAskQty = ask.qty - fillQty;
+    const hasBonusCost = ask.bonusCost !== undefined;
+    const makerBonusUsed = hasBonusCost
+      ? proportionalBonusSlice(ask.bonusCost!, fillQty, ask.qty)
+      : 0;
 
     fills.push({
       makerOrderId: ask.id,
@@ -174,13 +227,18 @@ export function matchBuyOrder(
       qty: fillQty,
       price: fillPrice,
       makerRemainingQty: leftoverAskQty,
+      ...(hasBonusCost ? { makerBonusUsed } : {}),
     });
 
     remainingQty -= fillQty;
     actualCost += fillQty * fillPrice;
 
     if (leftoverAskQty > 0) {
-      nextAsks.push({ ...ask, qty: leftoverAskQty });
+      nextAsks.push({
+        ...ask,
+        qty: leftoverAskQty,
+        ...(hasBonusCost ? { bonusCost: ask.bonusCost! - makerBonusUsed } : {}),
+      });
     }
   }
 
@@ -221,6 +279,8 @@ export function matchSellOrder(
   filledQty: number;
   remainingQty: number;
   proceeds: number;
+  filledBasisUsed: number;
+  restingAskBonusCost: number;
 } {
   const sortedBids = sortBids(book.bids);
   const nextBids: OrderBookEntry[] = [];
@@ -242,6 +302,10 @@ export function matchSellOrder(
     const fillQty = Math.min(remainingQty, bid.qty);
     const fillPrice = bid.price;
     const leftoverBidQty = bid.qty - fillQty;
+    const hasBonusEscrowed = bid.bonusEscrowed !== undefined;
+    const makerBonusUsed = hasBonusEscrowed
+      ? proportionalBonusSlice(bid.bonusEscrowed!, fillQty, bid.qty)
+      : 0;
 
     fills.push({
       makerOrderId: bid.id,
@@ -249,17 +313,30 @@ export function matchSellOrder(
       qty: fillQty,
       price: fillPrice,
       makerRemainingQty: leftoverBidQty,
+      ...(hasBonusEscrowed ? { makerBonusUsed } : {}),
     });
 
     remainingQty -= fillQty;
     proceeds += fillQty * fillPrice;
 
     if (leftoverBidQty > 0) {
-      nextBids.push({ ...bid, qty: leftoverBidQty });
+      nextBids.push({
+        ...bid,
+        qty: leftoverBidQty,
+        ...(hasBonusEscrowed
+          ? { bonusEscrowed: bid.bonusEscrowed! - makerBonusUsed }
+          : {}),
+      });
     }
   }
 
   const filledQty = incoming.qty - remainingQty;
+  const totalBonusCost = incoming.bonusCost ?? 0;
+  const filledBasisUsed =
+    totalBonusCost > 0
+      ? proportionalBonusSlice(totalBonusCost, filledQty, incoming.qty)
+      : 0;
+  const restingAskBonusCost = totalBonusCost - filledBasisUsed;
 
   const nextAsks =
     remainingQty > 0
@@ -268,6 +345,9 @@ export function matchSellOrder(
           {
             ...incoming,
             qty: remainingQty,
+            ...(incoming.bonusCost !== undefined
+              ? { bonusCost: restingAskBonusCost }
+              : {}),
           },
         ])
       : sortAsks(book.asks.map((a) => ({ ...a })));
@@ -281,6 +361,8 @@ export function matchSellOrder(
     filledQty,
     remainingQty,
     proceeds,
+    filledBasisUsed,
+    restingAskBonusCost,
   };
 }
 

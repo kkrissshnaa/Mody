@@ -7,32 +7,41 @@ import express, {
 } from "express";
 import cors from "cors";
 import {
-  ConversionDirection,
   OrderStatus,
   OrderType,
   PositionType,
   type Prisma,
   prisma,
+  TransferDirection,
 } from "db";
 import { extractAdminKey, isRequestAdmin } from "./admin-state";
 import {
   addShares,
   createPredictionMarket,
+  creditLockedUser,
   creditTradeTokens,
   debitTradeTokens,
   deductShares,
   formatMarketSummary,
+  formatUserBalance,
   lockMarket,
   lockOpenMarket,
+  lockUser,
+  lockUserMarketPositions,
+  reconcileMarketBonusBasis,
   resolvePredictionMarket,
+  USER_BALANCE_SELECT,
+  type BookBonusSide,
   type TxClient,
 } from "./market-service";
 import { middleware } from "./middleware";
 import {
+  allocateBuyBonus,
   COLLATERAL_PER_SHARE_PAIR,
   matchBuyOrder,
   matchSellOrder,
   parseOrderbook,
+  proportionalBonusSlice,
   removeOrderFromBooks,
   SelfTradeError,
   summarizeOrderbook,
@@ -42,8 +51,6 @@ import {
   HttpError,
   MAX_POSTGRES_INT32,
   parseCancelPayload,
-  parseConversionsQuery,
-  parseConvertPayload,
   parseCreateMarketPayload,
   parseHistoryQuery,
   parseNonEmptyString,
@@ -51,14 +58,11 @@ import {
   parseRedeemPayload,
   parseResolvePayload,
   parseSplitOrMergePayload,
+  parseUpdateUsernamePayload,
+  parseWalletAddPayload,
+  parseWalletSendPayload,
+  parseWalletTransfersQuery,
 } from "./validators";
-
-const USER_BALANCE_SELECT = {
-  id: true,
-  address: true,
-  usdtBalance: true,
-  tradeTokenBalance: true,
-} as const;
 
 function handleRouteError(res: Response, error: unknown, label: string): void {
   if (error instanceof HttpError) {
@@ -244,108 +248,135 @@ app.post("/markets/:id/resolve", middleware, async (req, res) => {
   }
 });
 
-async function handleConvert(
-  req: Request,
-  res: Response,
-  forcedDirection?: ConversionDirection,
-) {
+app.post("/wallet/add", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
 
   const userId = req.user.id;
+  const walletAddress = req.user.address;
 
   try {
-    const { direction, amount } = parseConvertPayload(
-      req.body,
-      forcedDirection,
-    );
-
-    const toTokens = direction === ConversionDirection.UsdtToTradeToken;
-    const sourceField = toTokens ? "usdtBalance" : "tradeTokenBalance";
-    const targetField = toTokens ? "tradeTokenBalance" : "usdtBalance";
-    const insufficientMsg = toTokens
-      ? "Insufficient USDT balance"
-      : "Insufficient trade token balance";
-    const overflowMsg = toTokens
-      ? "Resulting trade token balance exceeds maximum integer limit"
-      : "Resulting USDT balance exceeds maximum integer limit";
+    const { asset, amount } = parseWalletAddPayload(req.body);
 
     const result = await prisma.$transaction(async (tx) => {
-      const debited = await tx.user.updateMany({
-        where: {
-          id: userId,
-          [sourceField]: { gte: amount },
-        },
-        data: {
-          [sourceField]: { decrement: amount },
-        },
-      });
+      const current = await lockUser(tx, userId);
 
-      if (debited.count === 0) {
-        throw new HttpError(400, insufficientMsg);
-      }
-
-      const current = await tx.user.findUniqueOrThrow({
-        where: { id: userId },
-        select: USER_BALANCE_SELECT,
-      });
-
-      if (current[targetField] + amount > MAX_POSTGRES_INT32) {
-        throw new HttpError(400, overflowMsg);
+      if (current.tradeTokenBalance + amount > MAX_POSTGRES_INT32) {
+        throw new HttpError(
+          400,
+          "Resulting trade token balance exceeds maximum integer limit",
+        );
       }
 
       const updatedUser = await tx.user.update({
         where: { id: userId },
         data: {
-          [targetField]: { increment: amount },
+          tradeTokenBalance: { increment: amount },
         },
         select: USER_BALANCE_SELECT,
       });
 
-      const conversion = await tx.tokenConversion.create({
+      const transfer = await tx.walletTransfer.create({
         data: {
           userId,
-          direction,
+          direction: TransferDirection.DepositFromWallet,
+          asset,
           amount,
+          walletAddress,
         },
       });
 
       return {
-        direction,
+        direction: TransferDirection.DepositFromWallet,
+        asset,
         amount,
-        conversion,
-        updatedUser,
+        transfer,
+        updatedUser: formatUserBalance(updatedUser),
       };
     });
 
     res.json(result);
   } catch (error) {
-    handleRouteError(res, error, "POST /convert");
+    handleRouteError(res, error, "POST /wallet/add");
   }
-}
+});
 
-app.post("/convert", middleware, (req, res) => handleConvert(req, res));
-app.post("/convert/to-tokens", middleware, (req, res) =>
-  handleConvert(req, res, ConversionDirection.UsdtToTradeToken),
-);
-app.post("/convert/to-usdt", middleware, (req, res) =>
-  handleConvert(req, res, ConversionDirection.TradeTokenToUsdt),
-);
+app.post("/wallet/send", middleware, async (req, res) => {
+  if (!req.user) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
 
-app.get("/conversions", middleware, async (req, res) => {
+  const userId = req.user.id;
+  const userAddress = req.user.address;
+
+  try {
+    const { asset, amount, toAddress } = parseWalletSendPayload(
+      req.body,
+      userAddress,
+    );
+
+    const result = await prisma.$transaction(async (tx) => {
+      const current = await lockUser(tx, userId);
+      const withdrawableBalance = Math.max(
+        0,
+        current.tradeTokenBalance - current.bonusBalance,
+      );
+
+      if (amount > withdrawableBalance) {
+        throw new HttpError(
+          400,
+          "Insufficient withdrawable balance; bonus trading tokens cannot be transferred to wallet (only profits and added USDT)",
+        );
+      }
+
+      const updatedUser = await tx.user.update({
+        where: { id: userId },
+        data: {
+          tradeTokenBalance: { decrement: amount },
+        },
+        select: USER_BALANCE_SELECT,
+      });
+
+      const transfer = await tx.walletTransfer.create({
+        data: {
+          userId,
+          direction: TransferDirection.WithdrawToWallet,
+          asset,
+          amount,
+          walletAddress: toAddress,
+        },
+      });
+
+      return {
+        direction: TransferDirection.WithdrawToWallet,
+        asset,
+        amount,
+        transfer,
+        updatedUser: formatUserBalance(updatedUser),
+      };
+    });
+
+    res.json(result);
+  } catch (error) {
+    handleRouteError(res, error, "POST /wallet/send");
+  }
+});
+
+app.get("/wallet/transfers", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
   }
 
   try {
-    const { direction, limit, offset } = parseConversionsQuery(
+    const { direction, limit, offset } = parseWalletTransfersQuery(
       req.query as Record<string, unknown>,
     );
 
-    const conversions = await prisma.tokenConversion.findMany({
+    const transfers = await prisma.walletTransfer.findMany({
       where: {
         userId: req.user.id,
         ...(direction ? { direction } : {}),
@@ -356,11 +387,11 @@ app.get("/conversions", middleware, async (req, res) => {
     });
 
     res.json({
-      conversions,
+      transfers,
       pagination: { limit, offset },
     });
   } catch (error) {
-    handleRouteError(res, error, "GET /conversions");
+    handleRouteError(res, error, "GET /wallet/transfers");
   }
 });
 
@@ -381,7 +412,17 @@ app.post("/buy", middleware, async (req, res) => {
 
     const result = await prisma.$transaction(async (tx) => {
       const market = await lockOpenMarket(tx, marketId);
-      await debitTradeTokens(tx, userId, totalCost);
+
+      const preCheckUser = await tx.user.findUnique({
+        where: { id: userId },
+        select: USER_BALANCE_SELECT,
+      });
+      if (!preCheckUser || preCheckUser.tradeTokenBalance < totalCost) {
+        throw new HttpError(
+          400,
+          "Insufficient trade token balance; add USDT from your wallet first",
+        );
+      }
 
       const rawBook =
         positionType === PositionType.Yes
@@ -398,22 +439,101 @@ app.post("/buy", middleware, async (req, res) => {
         createdAt,
       });
 
-      const makerCredits = new Map<string, number>();
+      const makerCredits = new Map<
+        string,
+        { proceeds: number; bonusBasis: number }
+      >();
       for (const fill of matchResult.fills) {
-        makerCredits.set(
-          fill.makerUserId,
-          (makerCredits.get(fill.makerUserId) ?? 0) + fill.qty * fill.price,
+        const current = makerCredits.get(fill.makerUserId);
+        makerCredits.set(fill.makerUserId, {
+          proceeds: (current?.proceeds ?? 0) + fill.qty * fill.price,
+          bonusBasis:
+            (current?.bonusBasis ?? 0) + (fill.makerBonusUsed ?? 0),
+        });
+      }
+
+      // Lock all involved users in sorted ID order to prevent AB-BA deadlocks across markets.
+      const sortedUserIds = Array.from(
+        new Set([userId, ...makerCredits.keys()]),
+      ).sort();
+      const lockedUsers = new Map<
+        string,
+        Awaited<ReturnType<typeof lockUser>>
+      >();
+      for (const uid of sortedUserIds) {
+        lockedUsers.set(uid, await lockUser(tx, uid));
+        await lockUserMarketPositions(tx, uid, marketId);
+      }
+
+      const taker = lockedUsers.get(userId)!;
+      if (taker.tradeTokenBalance < totalCost) {
+        throw new HttpError(
+          400,
+          "Insufficient trade token balance; add USDT from your wallet first",
         );
       }
+
+      const bonusUsed = Math.min(taker.bonusBalance, totalCost);
+      const { filledBonusCost, restingBonusEscrowed, bonusRefund } =
+        allocateBuyBonus({
+          bonusUsed,
+          actualCost: matchResult.actualCost,
+          remainingQty: matchResult.remainingQty,
+          price,
+        });
+
+      const netTokenDebit = totalCost - matchResult.refund;
+      const netBonusDebit = bonusUsed - bonusRefund;
+
+      if (netTokenDebit > 0 || netBonusDebit > 0) {
+        await tx.user.update({
+          where: { id: userId },
+          data: {
+            ...(netTokenDebit > 0
+              ? { tradeTokenBalance: { decrement: netTokenDebit } }
+              : {}),
+            ...(netBonusDebit > 0
+              ? { bonusBalance: { decrement: netBonusDebit } }
+              : {}),
+          },
+        });
+      }
+
+      if (matchResult.remainingQty > 0 && restingBonusEscrowed > 0) {
+        for (const bid of matchResult.nextBook.bids) {
+          if (bid.id === orderId) {
+            bid.bonusEscrowed = restingBonusEscrowed;
+            break;
+          }
+        }
+      }
+
+      const oppositeType =
+        positionType === PositionType.Yes ? PositionType.No : PositionType.Yes;
+      const oppositeSide: BookBonusSide = {
+        type: oppositeType,
+        book: parseOrderbook(
+          positionType === PositionType.Yes
+            ? market.noOrderbook
+            : market.yesOrderbook,
+        ),
+        bookChanged: false,
+      };
+
       for (const makerId of Array.from(makerCredits.keys()).sort()) {
-        await creditTradeTokens(tx, makerId, makerCredits.get(makerId)!);
+        const credit = makerCredits.get(makerId)!;
+        const maker = lockedUsers.get(makerId)!;
+        const { bonusRecovered } = await reconcileMarketBonusBasis(tx, {
+          userId: makerId,
+          marketId,
+          proceeds: credit.proceeds,
+          basisUsed: credit.bonusBasis,
+          targetSides: [oppositeSide],
+        });
+        await creditLockedUser(tx, maker, credit.proceeds, bonusRecovered);
       }
 
       await updateMakerOrderStatuses(tx, matchResult.fills);
-
-      if (matchResult.refund > 0) {
-        await creditTradeTokens(tx, userId, matchResult.refund);
-      }
 
       const position =
         matchResult.filledQty > 0
@@ -423,6 +543,7 @@ app.post("/buy", middleware, async (req, res) => {
               marketId,
               positionType,
               matchResult.filledQty,
+              filledBonusCost,
             )
           : await tx.position.findUnique({
               where: {
@@ -437,10 +558,22 @@ app.post("/buy", middleware, async (req, res) => {
             ? {
                 yesOrderbook:
                   matchResult.nextBook as unknown as Prisma.InputJsonValue,
+                ...(oppositeSide.bookChanged
+                  ? {
+                      noOrderbook:
+                        oppositeSide.book as unknown as Prisma.InputJsonValue,
+                    }
+                  : {}),
               }
             : {
                 noOrderbook:
                   matchResult.nextBook as unknown as Prisma.InputJsonValue,
+                ...(oppositeSide.bookChanged
+                  ? {
+                      yesOrderbook:
+                        oppositeSide.book as unknown as Prisma.InputJsonValue,
+                    }
+                  : {}),
               },
       });
 
@@ -481,7 +614,7 @@ app.post("/buy", middleware, async (req, res) => {
         actualCost: matchResult.actualCost,
         refund: matchResult.refund,
         position,
-        updatedUser,
+        updatedUser: formatUserBalance(updatedUser),
       };
     });
 
@@ -510,14 +643,21 @@ app.post("/sell", middleware, async (req, res) => {
 
     const result = await prisma.$transaction(async (tx) => {
       const market = await lockOpenMarket(tx, marketId);
+      await lockUserMarketPositions(tx, userId, marketId);
 
-      const updatedPosition = await deductShares(
-        tx,
-        userId,
-        marketId,
-        positionType,
+      const existingPosition = await tx.position.findUnique({
+        where: {
+          userId_marketId_type: { userId, marketId, type: positionType },
+        },
+      });
+      if (!existingPosition || existingPosition.qty < amount) {
+        throw new HttpError(400, `Insufficient ${positionType} shares to sell`);
+      }
+
+      const sellBasisUsed = proportionalBonusSlice(
+        existingPosition.bonusCost,
         amount,
-        `Insufficient ${positionType} shares to sell`,
+        existingPosition.qty,
       );
 
       const rawBook =
@@ -533,29 +673,71 @@ app.post("/sell", middleware, async (req, res) => {
         qty: amount,
         originalQty: amount,
         createdAt,
+        ...(sellBasisUsed > 0 ? { bonusCost: sellBasisUsed } : {}),
       });
 
-      const buyerShares = new Map<string, number>();
+      const updatedPosition = await tx.position.update({
+        where: { id: existingPosition.id },
+        data: {
+          qty: { decrement: amount },
+          ...(sellBasisUsed > 0
+            ? { bonusCost: { decrement: sellBasisUsed } }
+            : {}),
+        },
+      });
+
+      const buyerShares = new Map<
+        string,
+        { qty: number; bonusCost: number }
+      >();
       for (const fill of matchResult.fills) {
-        buyerShares.set(
-          fill.makerUserId,
-          (buyerShares.get(fill.makerUserId) ?? 0) + fill.qty,
-        );
+        const current = buyerShares.get(fill.makerUserId);
+        buyerShares.set(fill.makerUserId, {
+          qty: (current?.qty ?? 0) + fill.qty,
+          bonusCost:
+            (current?.bonusCost ?? 0) + (fill.makerBonusUsed ?? 0),
+        });
       }
       for (const buyerId of Array.from(buyerShares.keys()).sort()) {
+        const allocation = buyerShares.get(buyerId)!;
         await addShares(
           tx,
           buyerId,
           marketId,
           positionType,
-          buyerShares.get(buyerId)!,
+          allocation.qty,
+          allocation.bonusCost,
         );
       }
 
       await updateMakerOrderStatuses(tx, matchResult.fills);
 
-      if (matchResult.proceeds > 0) {
-        await creditTradeTokens(tx, userId, matchResult.proceeds);
+      const oppositeType =
+        positionType === PositionType.Yes ? PositionType.No : PositionType.Yes;
+      const oppositeSide: BookBonusSide = {
+        type: oppositeType,
+        book: parseOrderbook(
+          positionType === PositionType.Yes
+            ? market.noOrderbook
+            : market.yesOrderbook,
+        ),
+        bookChanged: false,
+      };
+
+      if (matchResult.proceeds > 0 || matchResult.filledBasisUsed > 0) {
+        const { bonusRecovered } = await reconcileMarketBonusBasis(tx, {
+          userId,
+          marketId,
+          proceeds: matchResult.proceeds,
+          basisUsed: matchResult.filledBasisUsed,
+          targetSides: [oppositeSide],
+        });
+        await creditTradeTokens(
+          tx,
+          userId,
+          matchResult.proceeds,
+          bonusRecovered,
+        );
       }
 
       await tx.market.update({
@@ -565,10 +747,22 @@ app.post("/sell", middleware, async (req, res) => {
             ? {
                 yesOrderbook:
                   matchResult.nextBook as unknown as Prisma.InputJsonValue,
+                ...(oppositeSide.bookChanged
+                  ? {
+                      noOrderbook:
+                        oppositeSide.book as unknown as Prisma.InputJsonValue,
+                    }
+                  : {}),
               }
             : {
                 noOrderbook:
                   matchResult.nextBook as unknown as Prisma.InputJsonValue,
+                ...(oppositeSide.bookChanged
+                  ? {
+                      yesOrderbook:
+                        oppositeSide.book as unknown as Prisma.InputJsonValue,
+                    }
+                  : {}),
               },
       });
 
@@ -608,7 +802,7 @@ app.post("/sell", middleware, async (req, res) => {
         remainingQty: matchResult.remainingQty,
         proceeds: matchResult.proceeds,
         updatedPosition,
-        updatedUser,
+        updatedUser: formatUserBalance(updatedUser),
       };
     });
 
@@ -631,7 +825,10 @@ app.post("/split", middleware, async (req, res) => {
 
     const result = await prisma.$transaction(async (tx) => {
       await lockOpenMarket(tx, marketId);
-      await debitTradeTokens(tx, userId, collateral);
+      const { bonusUsed } = await debitTradeTokens(tx, userId, collateral);
+
+      const yesBonusCost = Math.ceil(bonusUsed / 2);
+      const noBonusCost = Math.floor(bonusUsed / 2);
 
       const yesPosition = await addShares(
         tx,
@@ -639,6 +836,7 @@ app.post("/split", middleware, async (req, res) => {
         marketId,
         PositionType.Yes,
         amount,
+        yesBonusCost,
       );
       const noPosition = await addShares(
         tx,
@@ -646,6 +844,7 @@ app.post("/split", middleware, async (req, res) => {
         marketId,
         PositionType.No,
         amount,
+        noBonusCost,
       );
 
       const market = await tx.market.update({
@@ -672,7 +871,7 @@ app.post("/split", middleware, async (req, res) => {
       });
 
       return {
-        updatedUser,
+        updatedUser: formatUserBalance(updatedUser),
         yesPosition,
         noPosition,
         market: formatMarketSummary(market),
@@ -698,24 +897,26 @@ app.post("/merge", middleware, async (req, res) => {
     const { marketId, amount, collateral } = parseSplitOrMergePayload(req.body);
 
     const result = await prisma.$transaction(async (tx) => {
-      await lockOpenMarket(tx, marketId);
+      const openMarket = await lockOpenMarket(tx, marketId);
 
-      const yesPosition = await deductShares(
-        tx,
-        userId,
-        marketId,
-        PositionType.Yes,
-        amount,
-        "Insufficient Yes shares to merge",
-      );
-      const noPosition = await deductShares(
-        tx,
-        userId,
-        marketId,
-        PositionType.No,
-        amount,
-        "Insufficient No shares to merge",
-      );
+      const { position: yesPosition, bonusBasisUsed: yesBasisUsed } =
+        await deductShares(
+          tx,
+          userId,
+          marketId,
+          PositionType.Yes,
+          amount,
+          "Insufficient Yes shares to merge",
+        );
+      const { position: noPosition, bonusBasisUsed: noBasisUsed } =
+        await deductShares(
+          tx,
+          userId,
+          marketId,
+          PositionType.No,
+          amount,
+          "Insufficient No shares to merge",
+        );
 
       const marketUpdated = await tx.market.updateMany({
         where: {
@@ -731,7 +932,54 @@ app.post("/merge", middleware, async (req, res) => {
         throw new HttpError(400, "Market liquidity invariant exceeded");
       }
 
-      await creditTradeTokens(tx, userId, collateral);
+      const yesSide: BookBonusSide = {
+        type: PositionType.Yes,
+        book: parseOrderbook(openMarket.yesOrderbook),
+        bookChanged: false,
+      };
+      const noSide: BookBonusSide = {
+        type: PositionType.No,
+        book: parseOrderbook(openMarket.noOrderbook),
+        bookChanged: false,
+      };
+
+      const { bonusRecovered, updatedBonusCostByType } =
+        await reconcileMarketBonusBasis(tx, {
+          userId,
+          marketId,
+          proceeds: collateral,
+          basisUsed: yesBasisUsed + noBasisUsed,
+          targetSides: [yesSide, noSide],
+        });
+
+      if (updatedBonusCostByType.Yes !== undefined) {
+        yesPosition.bonusCost = updatedBonusCostByType.Yes;
+      }
+      if (updatedBonusCostByType.No !== undefined) {
+        noPosition.bonusCost = updatedBonusCostByType.No;
+      }
+
+      if (yesSide.bookChanged || noSide.bookChanged) {
+        await tx.market.update({
+          where: { id: marketId },
+          data: {
+            ...(yesSide.bookChanged
+              ? {
+                  yesOrderbook:
+                    yesSide.book as unknown as Prisma.InputJsonValue,
+                }
+              : {}),
+            ...(noSide.bookChanged
+              ? {
+                  noOrderbook:
+                    noSide.book as unknown as Prisma.InputJsonValue,
+                }
+              : {}),
+          },
+        });
+      }
+
+      await creditTradeTokens(tx, userId, collateral, bonusRecovered);
 
       const market = await tx.market.findUniqueOrThrow({
         where: { id: marketId },
@@ -756,7 +1004,7 @@ app.post("/merge", middleware, async (req, res) => {
       });
 
       return {
-        updatedUser,
+        updatedUser: formatUserBalance(updatedUser),
         yesPosition,
         noPosition,
         market: formatMarketSummary(market),
@@ -808,15 +1056,21 @@ app.post("/cancel", middleware, async (req, res) => {
 
       if (located.side === "bid") {
         refundedTokens = located.entry.qty * located.entry.price;
-        await creditTradeTokens(tx, userId, refundedTokens);
+        const refundedBonus = Math.min(
+          refundedTokens,
+          Math.max(0, located.entry.bonusEscrowed ?? 0),
+        );
+        await creditTradeTokens(tx, userId, refundedTokens, refundedBonus);
       } else {
         restoredShares = located.entry.qty;
+        const restoredBonusCost = Math.max(0, located.entry.bonusCost ?? 0);
         await addShares(
           tx,
           userId,
           marketId,
           located.positionType,
           restoredShares,
+          restoredBonusCost,
         );
       }
 
@@ -836,7 +1090,7 @@ app.post("/cancel", middleware, async (req, res) => {
         side: located.side,
         refundedTokens,
         restoredShares,
-        updatedUser,
+        updatedUser: formatUserBalance(updatedUser),
       };
     });
 
@@ -863,6 +1117,13 @@ app.post("/redeem", middleware, async (req, res) => {
         throw new HttpError(400, "Market is not resolved yet");
       }
 
+      await lockUserMarketPositions(tx, userId, marketId);
+
+      const losingType =
+        market.resolution === PositionType.Yes
+          ? PositionType.No
+          : PositionType.Yes;
+
       const winningPosition = await tx.position.findUnique({
         where: {
           userId_marketId_type: {
@@ -877,25 +1138,47 @@ app.post("/redeem", middleware, async (req, res) => {
         throw new HttpError(400, "No winning shares to redeem");
       }
 
+      const losingPosition = await tx.position.findUnique({
+        where: {
+          userId_marketId_type: {
+            userId,
+            marketId,
+            type: losingType,
+          },
+        },
+      });
+
       const redeemedQty = winningPosition.qty;
       const payout = redeemedQty * COLLATERAL_PER_SHARE_PAIR;
       if (!Number.isSafeInteger(payout)) {
         throw new HttpError(400, "Payout exceeds safe integer limits");
       }
 
+      const basisUsed =
+        Math.max(0, winningPosition.bonusCost) +
+        Math.max(0, losingPosition?.bonusCost ?? 0);
+      const bonusRecovered = Math.min(payout, basisUsed);
+
       const cleared = await tx.position.updateMany({
         where: {
           id: winningPosition.id,
           qty: redeemedQty,
         },
-        data: { qty: 0 },
+        data: { qty: 0, bonusCost: 0 },
       });
 
       if (cleared.count === 0) {
         throw new HttpError(409, "Position was modified concurrently");
       }
 
-      await creditTradeTokens(tx, userId, payout);
+      if (losingPosition && losingPosition.bonusCost > 0) {
+        await tx.position.update({
+          where: { id: losingPosition.id },
+          data: { bonusCost: 0 },
+        });
+      }
+
+      await creditTradeTokens(tx, userId, payout, bonusRecovered);
 
       const updatedUser = await tx.user.findUniqueOrThrow({
         where: { id: userId },
@@ -907,7 +1190,7 @@ app.post("/redeem", middleware, async (req, res) => {
         resolution: market.resolution,
         redeemedQty,
         payout,
-        updatedUser,
+        updatedUser: formatUserBalance(updatedUser),
       };
     });
 
@@ -937,7 +1220,7 @@ async function handleGetCurrentUser(
       throw new HttpError(404, "User not found");
     }
 
-    res.json(user);
+    res.json(formatUserBalance(user));
   } catch (error) {
     handleRouteError(res, error, label);
   }
@@ -946,6 +1229,25 @@ async function handleGetCurrentUser(
 app.get("/me", middleware, (req, res) =>
   handleGetCurrentUser(req, res, "GET /me"),
 );
+app.patch("/me", middleware, async (req, res) => {
+  if (!req.user) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+
+  try {
+    const { username } = parseUpdateUsernamePayload(req.body);
+    const updatedUser = await prisma.user.update({
+      where: { id: req.user.id },
+      data: { username },
+      select: USER_BALANCE_SELECT,
+    });
+
+    res.json(formatUserBalance(updatedUser));
+  } catch (error) {
+    handleRouteError(res, error, "PATCH /me");
+  }
+});
 app.get("/balance", middleware, (req, res) =>
   handleGetCurrentUser(req, res, "GET /balance"),
 );

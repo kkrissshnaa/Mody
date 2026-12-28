@@ -4,7 +4,6 @@ import { stdin as defaultInput, stdout as defaultOutput } from "node:process";
 import { PositionType, type PrismaClient, prisma } from "db";
 import {
   createPredictionMarket,
-  creditUserUsdt,
   formatMarketSummary,
   resolvePredictionMarket,
 } from "./market-service";
@@ -89,19 +88,10 @@ const RESOLVE_ALLOWED_FLAGS = new Set([
   "resolution",
   "help",
 ]);
-const CREDIT_ALLOWED_FLAGS = new Set([
-  "address",
-  "wallet",
-  "amount",
-  "cents",
-  "usd",
-  "help",
-]);
 const ALL_ALLOWED_FLAGS = new Set([
   ...POST_ALLOWED_FLAGS,
   ...LIST_ALLOWED_FLAGS,
   ...RESOLVE_ALLOWED_FLAGS,
-  ...CREDIT_ALLOWED_FLAGS,
 ]);
 
 const COMMAND_ALLOWED_FLAGS: Record<string, Set<string>> = {
@@ -109,7 +99,6 @@ const COMMAND_ALLOWED_FLAGS: Record<string, Set<string>> = {
   create: POST_ALLOWED_FLAGS,
   list: LIST_ALLOWED_FLAGS,
   resolve: RESOLVE_ALLOWED_FLAGS,
-  credit: CREDIT_ALLOWED_FLAGS,
   interactive: ALL_ALLOWED_FLAGS,
 };
 
@@ -147,39 +136,6 @@ function parseResolutionInput(raw: string): PositionType {
   throw new Error("Resolution outcome must be 'Yes' or 'No'.");
 }
 
-function parseUsdtAmountCents(
-  flags: Record<string, string | boolean>,
-  amountInput?: string,
-): number {
-  const usdStr = getStringFlag(flags, "usd");
-  const explicitCents = getStringFlag(flags, "amount", "cents");
-  if (usdStr && (amountInput || explicitCents)) {
-    throw new Error("Provide either --amount <cents> or --usd <dollars>, not both.");
-  }
-
-  if (usdStr) {
-    const parsedUsd = Number(usdStr);
-    if (!Number.isFinite(parsedUsd) || parsedUsd <= 0) {
-      throw new Error("--usd must be a positive number.");
-    }
-    const cents = Math.round(parsedUsd * 100);
-    if (!Number.isInteger(cents) || cents <= 0) {
-      throw new Error("--usd must convert to a positive cent amount.");
-    }
-    return cents;
-  }
-
-  const rawCents = amountInput ?? explicitCents;
-  if (!rawCents) {
-    throw new Error("Provide --amount <cents> or --usd <dollars>.");
-  }
-  const cents = Number(rawCents);
-  if (!Number.isInteger(cents) || cents <= 0) {
-    throw new Error("Amount in cents must be a positive whole integer.");
-  }
-  return cents;
-}
-
 export function getCliHelpText(): string {
   return [
     "Prediction Market Admin CLI",
@@ -189,13 +145,11 @@ export function getCliHelpText(): string {
     "  bun run admin post --name <title> --description <text> [--resolution <text>]",
     "  bun run admin list [--status open|resolved]",
     "  bun run admin resolve --id <marketId> --outcome <Yes|No>",
-    "  bun run admin credit --address <wallet> (--amount <cents> | --usd <dollars>)",
     "",
     "Commands:",
     "  post (create)  Post a new bet / prediction with name & description",
     "  list           List prediction markets",
     "  resolve        Resolve an open market and refund resting orders",
-    "  credit         Credit USDT (in cents or USD) to a user wallet",
     "  help           Show this help message",
   ].join("\n");
 }
@@ -342,41 +296,6 @@ async function handleResolveCommand(
   return result;
 }
 
-async function handleCreditCommand(
-  db: PrismaClient,
-  flags: Record<string, string | boolean>,
-  io: CliIo,
-  interactive: boolean,
-) {
-  const addressFlag = getStringFlag(flags, "address", "wallet");
-  const address = interactive
-    ? await promptNonEmpty(io, "User wallet address", addressFlag)
-    : (() => {
-        if (!addressFlag) {
-          throw new Error("Missing required --address flag.");
-        }
-        return addressFlag;
-      })();
-
-  let amountInput: string | undefined;
-  if (
-    interactive &&
-    !getStringFlag(flags, "amount", "cents", "usd")
-  ) {
-    amountInput = await promptNonEmpty(io, "Amount in cents (100 = $1.00 USDT)");
-  }
-
-  const amount = parseUsdtAmountCents(flags, amountInput);
-  const user = await creditUserUsdt(db, { address, amount });
-  io.log(
-    `Credited ${amount} cents ($${(amount / 100).toFixed(2)} USDT) to ${user.address}.`,
-  );
-  io.log(
-    `  USDT: ${user.usdtBalance} cents | Trade Tokens: ${user.tradeTokenBalance} cents`,
-  );
-  return user;
-}
-
 /** Runs the admin CLI either from command-line flags or an interactive menu. */
 export async function runAdminCli(
   argv: string[],
@@ -414,19 +333,16 @@ export async function runAdminCli(
       io.log("  1) Post a new prediction");
       io.log("  2) List predictions");
       io.log("  3) Resolve a prediction");
-      io.log("  4) Credit user USDT");
-      io.log("  5) Exit");
+      io.log("  4) Exit");
 
-      const choice = (await io.ask("Select option [1-5]: ")).trim();
+      const choice = (await io.ask("Select option [1-4]: ")).trim();
       if (choice === "1" || choice.toLowerCase() === "post") {
         await handlePostCommand(db, flags, io, true);
       } else if (choice === "2" || choice.toLowerCase() === "list") {
         await handleListCommand(db, flags, io);
       } else if (choice === "3" || choice.toLowerCase() === "resolve") {
         await handleResolveCommand(db, flags, io, true);
-      } else if (choice === "4" || choice.toLowerCase() === "credit") {
-        await handleCreditCommand(db, flags, io, true);
-      } else if (choice === "5" || choice.toLowerCase() === "exit") {
+      } else if (choice === "4" || choice.toLowerCase() === "exit") {
         io.log("Exiting.");
       } else {
         throw new Error(`Unknown menu option "${choice}".`);
@@ -444,10 +360,6 @@ export async function runAdminCli(
     }
     if (command === "resolve") {
       await handleResolveCommand(db, flags, io, false);
-      return 0;
-    }
-    if (command === "credit") {
-      await handleCreditCommand(db, flags, io, false);
       return 0;
     }
 

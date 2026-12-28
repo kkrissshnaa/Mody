@@ -8,9 +8,9 @@ export type MarketStatusFilter = "open" | "resolved";
 
 export type BookSide = "bid" | "ask";
 
-export type ConversionDirection = "UsdtToTradeToken" | "TradeTokenToUsdt";
+export type TransferDirection = "DepositFromWallet" | "WithdrawToWallet";
 
-export type ConvertDirectionInput = "usdt_to_token" | "token_to_usdt";
+export type WalletAsset = "USDT";
 
 export interface OrderbookLevel {
   price: number;
@@ -50,39 +50,58 @@ export interface MarketOrderbookResponse {
 export interface UserProfile {
   id: string;
   address: string;
-  usdtBalance: number;
+  username?: string | null;
   tradeTokenBalance: number;
+  bonusBalance: number;
+  withdrawableBalance: number;
+  bonusGranted: boolean;
 }
 
-export interface UserRecord {
-  id: string;
-  address: string;
-  usdtBalance: number;
-  tradeTokenBalance: number;
+export interface UpdateUsernamePayload {
+  username: string | null;
 }
 
-export interface TokenConversion {
+export type UserRecord = UserProfile;
+
+export interface WalletTransfer {
   id: string;
   userId: string;
-  direction: ConversionDirection;
+  direction: TransferDirection;
+  asset: WalletAsset;
   amount: number;
+  walletAddress: string;
   createdAt: string;
 }
 
-export interface ConvertPayload {
-  direction: ConvertDirectionInput | ConversionDirection;
+export interface WalletAddPayload {
   amount: number;
+  asset: WalletAsset;
 }
 
-export interface ConvertResponse {
-  direction: ConversionDirection;
+export interface WalletAddResponse {
+  direction: "DepositFromWallet";
+  asset: WalletAsset;
   amount: number;
-  conversion: TokenConversion;
-  updatedUser: UserRecord;
+  transfer: WalletTransfer;
+  updatedUser: UserProfile;
 }
 
-export interface ConversionsQueryParams {
-  direction?: ConvertDirectionInput | ConversionDirection;
+export interface WalletSendPayload {
+  amount: number;
+  toAddress?: string;
+  asset: WalletAsset;
+}
+
+export interface WalletSendResponse {
+  direction: "WithdrawToWallet";
+  asset: WalletAsset;
+  amount: number;
+  transfer: WalletTransfer;
+  updatedUser: UserProfile;
+}
+
+export interface WalletTransfersQueryParams {
+  direction?: TransferDirection;
   limit?: number;
   offset?: number;
 }
@@ -92,8 +111,8 @@ export interface HistoryPagination {
   offset: number;
 }
 
-export interface ConversionsResponse {
-  conversions: TokenConversion[];
+export interface WalletTransfersResponse {
+  transfers: WalletTransfer[];
   pagination: HistoryPagination;
 }
 
@@ -103,6 +122,7 @@ export interface Position {
   marketId: string;
   type: PositionType;
   qty: number;
+  bonusCost?: number;
   market?: Market;
 }
 
@@ -170,7 +190,7 @@ export interface BuyOrderResponse {
   actualCost: number;
   refund: number;
   position: Position | null;
-  updatedUser: UserRecord;
+  updatedUser: UserProfile;
 }
 
 export type BuyResponse = BuyOrderResponse;
@@ -183,7 +203,7 @@ export interface SellOrderResponse {
   remainingQty: number;
   proceeds: number;
   updatedPosition: Position;
-  updatedUser: UserRecord;
+  updatedUser: UserProfile;
 }
 
 export type SellResponse = SellOrderResponse;
@@ -194,7 +214,7 @@ export interface SplitMergePayload {
 }
 
 export interface SplitMergeResponse {
-  updatedUser: UserRecord;
+  updatedUser: UserProfile;
   yesPosition: Position;
   noPosition: Position;
   market: Market;
@@ -215,7 +235,7 @@ export interface CancelOrderResponse {
   side: BookSide;
   refundedTokens: number;
   restoredShares: number;
-  updatedUser: UserRecord;
+  updatedUser: UserProfile;
 }
 
 export type CancelResponse = CancelOrderResponse;
@@ -229,7 +249,7 @@ export interface RedeemSharesResponse {
   resolution: PositionType;
   redeemedQty: number;
   payout: number;
-  updatedUser: UserRecord;
+  updatedUser: UserProfile;
 }
 
 export type RedeemResponse = RedeemSharesResponse;
