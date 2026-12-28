@@ -4,10 +4,6 @@ import type {
   BuyOrderResponse,
   CancelOrderPayload,
   CancelOrderResponse,
-  ConversionsQueryParams,
-  ConversionsResponse,
-  ConvertPayload,
-  ConvertResponse,
   HealthResponse,
   HistoryQueryParams,
   HistoryResponse,
@@ -22,7 +18,14 @@ import type {
   SellOrderResponse,
   SplitMergePayload,
   SplitMergeResponse,
+  UpdateUsernamePayload,
   UserProfile,
+  WalletAddPayload,
+  WalletAddResponse,
+  WalletSendPayload,
+  WalletSendResponse,
+  WalletTransfersQueryParams,
+  WalletTransfersResponse,
 } from "../types/market";
 
 export const API_BASE_URL =
@@ -70,6 +73,17 @@ export async function getMe(token: string): Promise<UserProfile> {
   return data;
 }
 
+export async function updateUsername(
+  token: string,
+  username: string | null,
+): Promise<UserProfile> {
+  const payload: UpdateUsernamePayload = { username };
+  const { data } = await apiClient.patch<UserProfile>("/me", payload, {
+    headers: buildAuthHeaders(token),
+  });
+  return data;
+}
+
 export async function getBalance(token: string): Promise<UserProfile> {
   const { data } = await apiClient.get<UserProfile>("/balance", {
     headers: buildAuthHeaders(token),
@@ -77,24 +91,56 @@ export async function getBalance(token: string): Promise<UserProfile> {
   return data;
 }
 
-export async function convertTokens(
+export async function addWalletUsdt(
   token: string,
-  payload: ConvertPayload,
-): Promise<ConvertResponse> {
-  const { data } = await apiClient.post<ConvertResponse>("/convert", payload, {
-    headers: buildAuthHeaders(token),
-  });
+  payload: WalletAddPayload,
+): Promise<WalletAddResponse> {
+  const { data } = await apiClient.post<WalletAddResponse>(
+    "/wallet/add",
+    payload,
+    {
+      headers: buildAuthHeaders(token),
+    },
+  );
   return data;
 }
 
-export async function getConversions(
+export async function sendWalletUsdt(
   token: string,
-  params?: ConversionsQueryParams,
-): Promise<ConversionsResponse> {
-  const { data } = await apiClient.get<ConversionsResponse>("/conversions", {
-    headers: buildAuthHeaders(token),
-    params,
-  });
+  payload: WalletSendPayload,
+): Promise<WalletSendResponse> {
+  const { data } = await apiClient.post<WalletSendResponse>(
+    "/wallet/send",
+    payload,
+    {
+      headers: buildAuthHeaders(token),
+    },
+  );
+  return data;
+}
+
+export async function getWalletTransfers(
+  token: string,
+  params?: WalletTransfersQueryParams,
+): Promise<WalletTransfersResponse> {
+  const query: Record<string, string | number> = {};
+  if (params?.direction) {
+    query.direction = params.direction;
+  }
+  if (typeof params?.limit === "number") {
+    query.limit = params.limit;
+  }
+  if (typeof params?.offset === "number") {
+    query.offset = params.offset;
+  }
+
+  const { data } = await apiClient.get<WalletTransfersResponse>(
+    "/wallet/transfers",
+    {
+      headers: buildAuthHeaders(token),
+      params: Object.keys(query).length > 0 ? query : undefined,
+    },
+  );
   return data;
 }
 

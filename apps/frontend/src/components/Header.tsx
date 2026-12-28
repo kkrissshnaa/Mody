@@ -1,85 +1,43 @@
-import { formatAddress, formatCents } from "../lib/format";
+import modyLogo from "../assets/mody-logo-transparent.png";
+import { formatCents } from "../lib/format";
 
-export type AppTab = "markets" | "portfolio";
+export type AppView = "markets" | "user";
 
 interface HeaderProps {
-  activeTab: AppTab;
-  onTabChange: (tab: AppTab) => void;
+  activeView: AppView;
   isConnected: boolean;
   authLoading: boolean;
   connecting: boolean;
-  disconnecting: boolean;
-  address: string | null;
-  usdtBalance: number | null;
   tradeTokenBalance: number | null;
-  apiOnline: boolean | null;
+  onGoHome: () => void;
+  onOpenUserWindow: () => void;
   onConnect: () => void;
-  onDisconnect: () => void;
-  onOpenConverter: () => void;
 }
 
-const NAV_ITEMS: ReadonlyArray<{ id: AppTab; label: string }> = [
-  { id: "markets", label: "Markets" },
-  { id: "portfolio", label: "Portfolio" },
-];
-
 export function Header({
-  activeTab,
-  onTabChange,
+  activeView,
   isConnected,
   authLoading,
   connecting,
-  disconnecting,
-  address,
-  usdtBalance,
   tradeTokenBalance,
-  apiOnline,
+  onGoHome,
+  onOpenUserWindow,
   onConnect,
-  onDisconnect,
-  onOpenConverter,
 }: HeaderProps) {
+  const isUserWindowOpen = activeView === "user";
+
   return (
     <header className="pm-header">
       <div className="pm-container pm-header-inner">
-        <div className="pm-row">
-          <button
-            type="button"
-            className="pm-brand"
-            style={{ background: "transparent", border: 0, padding: 0 }}
-            onClick={() => onTabChange("markets")}
-          >
-            <span className="pm-brand-mark" aria-hidden="true">
-              PM
-            </span>
-            <span className="pm-brand-title">Prediction Market</span>
-          </button>
-
-          {apiOnline === false && (
-            <span
-              className="pm-badge pm-badge--partial"
-              title="Backend API could not be reached"
-            >
-              API Offline
-            </span>
-          )}
-        </div>
-
-        <nav className="pm-nav" aria-label="Primary navigation">
-          {NAV_ITEMS.map((item) => {
-            const isActive = activeTab === item.id;
-            return (
-              <button
-                key={item.id}
-                type="button"
-                className={`pm-nav-tab${isActive ? " pm-nav-tab--active" : ""}`}
-                aria-current={isActive ? "page" : undefined}
-                onClick={() => onTabChange(item.id)}
-              >
-                {item.label}
-              </button>
-            );
-          })}
-        </nav>
+        <button type="button" className="pm-brand" onClick={onGoHome}>
+          <img
+            className="pm-brand-logo"
+            src={modyLogo}
+            alt=""
+            aria-hidden="true"
+          />
+          <span className="pm-brand-title">mody</span>
+        </button>
 
         <div className="pm-header-actions">
           {authLoading ? (
@@ -87,7 +45,7 @@ export function Header({
           ) : !isConnected ? (
             <button
               type="button"
-              className="pm-btn pm-btn--primary pm-btn--sm"
+              className="pm-btn pm-btn--accent pm-btn--sm"
               onClick={onConnect}
               disabled={connecting}
             >
@@ -97,7 +55,7 @@ export function Header({
             <>
               <div
                 className="pm-balance-pill pm-balance-pill--tokens"
-                title="Available Trade Tokens (used for trading & splits)"
+                title="Available Trading Tokens (used for trading & splits)"
               >
                 <span>
                   {tradeTokenBalance !== null
@@ -105,41 +63,30 @@ export function Header({
                     : "—"}
                 </span>
                 <span className="text-xs text-yes font-medium">
-                  Trade Tokens
-                </span>
-              </div>
-
-              <div className="pm-balance-pill" title="Available USDT Balance">
-                <span>
-                  {usdtBalance !== null ? formatCents(usdtBalance) : "—"}
-                </span>
-                <span className="text-xs text-muted font-medium">USDT</span>
-              </div>
-
-              <button
-                type="button"
-                className="pm-btn pm-btn--secondary pm-btn--sm"
-                onClick={onOpenConverter}
-              >
-                Convert
-              </button>
-
-              <div
-                className="pm-wallet-chip"
-                title={address ?? "Connected Solana wallet"}
-              >
-                <span className="mono text-xs">
-                  {address ? formatAddress(address) : "Connected"}
+                  Trading Tokens
                 </span>
               </div>
 
               <button
                 type="button"
-                className="pm-btn pm-btn--secondary pm-btn--sm"
-                onClick={onDisconnect}
-                disabled={disconnecting}
+                className={`pm-user-btn${isUserWindowOpen ? " pm-user-btn--active" : ""}`}
+                aria-label="Open user window"
+                aria-pressed={isUserWindowOpen}
+                title="Open user window"
+                onClick={onOpenUserWindow}
               >
-                {disconnecting ? "Disconnecting…" : "Disconnect"}
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
+                >
+                  <path d="M19 21v-2a4 4 0 0 0-4-4H9a4 4 0 0 0-4 4v2" />
+                  <circle cx="12" cy="7" r="4" />
+                </svg>
               </button>
             </>
           )}

@@ -1,9 +1,11 @@
 import { describe, expect, it } from "bun:test";
 import { PositionType } from "db";
 import {
+  allocateBuyBonus,
   matchBuyOrder,
   matchSellOrder,
   parseOrderbook,
+  proportionalBonusSlice,
   removeOrderFromBooks,
   SelfTradeError,
   summarizeOrderbook,
@@ -183,5 +185,136 @@ describe("CLOB orderbook engine", () => {
     expect(removed?.nextNoBook.asks).toEqual([]);
     expect(removed?.nextYesBook.bids).toHaveLength(1);
     expect(removeOrderFromBooks(yesBook, noBook, "missing")).toBeNull();
+  });
+
+  it("tracks and slices bonusEscrowed and bonusCost across fills without exposing them publicly", () => {
+    expect(proportionalBonusSlice(0, 5, 10)).toBe(0);
+    expect(proportionalBonusSlice(100, 1, 3)).toBe(34);
+    expect(proportionalBonusSlice(100, 3, 3)).toBe(100);
+
+    expect(
+      allocateBuyBonus({
+        bonusUsed: 700,
+        actualCost: 240,
+        remainingQty: 4,
+        price: 70,
+      }),
+    ).toEqual({
+      filledBonusCost: 240,
+      restingBonusEscrowed: 280,
+      bonusRefund: 180,
+    });
+
+    expect(
+      allocateBuyBonus({
+        bonusUsed: 500,
+        actualCost: 200,
+        remainingQty: 0,
+        price: 80,
+      }),
+    ).toEqual({
+      filledBonusCost: 200,
+      restingBonusEscrowed: 0,
+      bonusRefund: 300,
+    });
+
+    const bookWithBonus = parseOrderbook({
+      bids: [
+        {
+          id: "b1",
+          userId: "u1",
+          price: 50,
+          qty: 10,
+          originalQty: 10,
+          createdAt: "2026-01-01T00:00:00Z",
+          bonusEscrowed: 500,
+        },
+        {
+          id: "bad-bonus",
+          userId: "u9",
+          price: 40,
+          qty: 5,
+          originalQty: 5,
+          createdAt: "2026-01-01T00:00:00Z",
+          bonusEscrowed: -1,
+        },
+      ],
+      asks: [
+        {
+          id: "a1",
+          userId: "u2",
+          price: 60,
+          qty: 10,
+          originalQty: 10,
+          createdAt: "2026-01-01T00:00:00Z",
+          bonusCost: 400,
+        },
+      ],
+    });
+    expect(bookWithBonus.bids).toHaveLength(1);
+    expect(bookWithBonus.bids[0]?.bonusEscrowed).toBe(500);
+    expect(bookWithBonus.asks[0]?.bonusCost).toBe(400);
+
+    const summary = summarizeOrderbook(bookWithBonus);
+    expect(JSON.stringify(summary)).not.toContain("bonus");
+
+    const buyRes = matchBuyOrder(bookWithBonus, {
+      id: "buy-bonus",
+      userId: "u3",
+      price: 60,
+      qty: 3,
+      originalQty: 3,
+      createdAt: "2026-01-01T00:01:00Z",
+    });
+    expect(buyRes.fills).toEqual([
+      {
+        makerOrderId: "a1",
+        makerUserId: "u2",
+        qty: 3,
+        price: 60,
+        makerRemainingQty: 7,
+        makerBonusUsed: 120,
+      },
+    ]);
+    expect(buyRes.nextBook.asks[0]?.bonusCost).toBe(280);
+
+    const sellRes = matchSellOrder(bookWithBonus, {
+      id: "sell-bonus",
+      userId: "u4",
+      price: 50,
+      qty: 10,
+      originalQty: 10,
+      createdAt: "2026-01-01T00:02:00Z",
+      bonusCost: 500,
+    });
+    expect(sellRes.filledQty).toBe(10);
+    expect(sellRes.filledBasisUsed).toBe(500);
+    expect(sellRes.restingAskBonusCost).toBe(0);
+    expect(sellRes.fills).toEqual([
+      {
+        makerOrderId: "b1",
+        makerUserId: "u1",
+        qty: 10,
+        price: 50,
+        makerRemainingQty: 0,
+        makerBonusUsed: 500,
+      },
+    ]);
+
+    const partialSell = matchSellOrder(
+      { bids: [], asks: [] },
+      {
+        id: "sell-rest",
+        userId: "u4",
+        price: 65,
+        qty: 10,
+        originalQty: 10,
+        createdAt: "2026-01-01T00:03:00Z",
+        bonusCost: 500,
+      },
+    );
+    expect(partialSell.filledBasisUsed).toBe(0);
+    expect(partialSell.restingAskBonusCost).toBe(500);
+    expect(partialSell.nextBook.asks[0]?.bonusCost).toBe(500);
   });
 });

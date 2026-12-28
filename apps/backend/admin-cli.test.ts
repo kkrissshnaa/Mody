@@ -11,8 +11,9 @@ const { getCliHelpText, parseCliArgs, runAdminCli } = await import(
 interface MockUser {
   id: string;
   address: string;
-  usdtBalance: number;
   tradeTokenBalance: number;
+  bonusBalance: number;
+  bonusGranted: boolean;
   createdAt: Date;
   updatedAt: Date;
 }
@@ -37,6 +38,7 @@ interface MockPosition {
   marketId: string;
   type: "Yes" | "No";
   qty: number;
+  bonusCost: number;
 }
 
 interface MockOrder {
@@ -95,16 +97,18 @@ function createMockCliDb(initial?: Partial<MockCliState>) {
       }: {
         data: {
           address: string;
-          usdtBalance: number;
-          tradeTokenBalance: number;
+          tradeTokenBalance?: number;
+          bonusBalance?: number;
+          bonusGranted?: boolean;
         };
       }) => {
         const now = new Date();
         const user: MockUser = {
           id: `user-${idSeq++}`,
           address: data.address,
-          usdtBalance: data.usdtBalance,
-          tradeTokenBalance: data.tradeTokenBalance,
+          tradeTokenBalance: data.tradeTokenBalance ?? 0,
+          bonusBalance: data.bonusBalance ?? 0,
+          bonusGranted: data.bonusGranted ?? false,
           createdAt: now,
           updatedAt: now,
         };
@@ -117,17 +121,17 @@ function createMockCliDb(initial?: Partial<MockCliState>) {
       }: {
         where: { id: string };
         data: {
-          usdtBalance?: { increment?: number };
           tradeTokenBalance?: { increment?: number };
+          bonusBalance?: { increment?: number };
         };
       }) => {
         const user = state.users.find((u) => u.id === where.id);
         if (!user) throw new Error("User not found");
-        if (data.usdtBalance?.increment !== undefined) {
-          user.usdtBalance += data.usdtBalance.increment;
-        }
         if (data.tradeTokenBalance?.increment !== undefined) {
           user.tradeTokenBalance += data.tradeTokenBalance.increment;
+        }
+        if (data.bonusBalance?.increment !== undefined) {
+          user.bonusBalance += data.bonusBalance.increment;
         }
         user.updatedAt = new Date();
         return user;
@@ -223,8 +227,12 @@ function createMockCliDb(initial?: Partial<MockCliState>) {
           marketId: string;
           type: "Yes" | "No";
           qty: number;
+          bonusCost?: number;
         };
-        update: { qty: { increment: number } };
+        update: {
+          qty: { increment: number };
+          bonusCost?: { increment: number };
+        };
       }) => {
         const key = where.userId_marketId_type;
         let pos = state.positions.find(
@@ -234,10 +242,20 @@ function createMockCliDb(initial?: Partial<MockCliState>) {
             p.type === key.type,
         );
         if (!pos) {
-          pos = { id: `pos-${idSeq++}`, ...create };
+          pos = {
+            id: `pos-${idSeq++}`,
+            userId: create.userId,
+            marketId: create.marketId,
+            type: create.type,
+            qty: create.qty,
+            bonusCost: create.bonusCost ?? 0,
+          };
           state.positions.push(pos);
         } else {
           pos.qty += update.qty.increment;
+          if (update.bonusCost?.increment !== undefined) {
+            pos.bonusCost += update.bonusCost.increment;
+          }
         }
         return pos;
       },
@@ -359,10 +377,10 @@ describe("parseCliArgs", () => {
     });
 
     expect(
-      parseCliArgs(["credit", "--address", "Wallet1", "--amount", "-50"]),
+      parseCliArgs(["resolve", "--id", "m-1", "--outcome", "Yes"]),
     ).toEqual({
-      command: "credit",
-      flags: { address: "Wallet1", amount: "-50" },
+      command: "resolve",
+      flags: { id: "m-1", outcome: "Yes" },
       positionals: [],
     });
 
@@ -385,6 +403,7 @@ describe("runAdminCli", () => {
       expect(code).toBe(0);
       expect(errors).toHaveLength(0);
       expect(logs).toEqual([getCliHelpText()]);
+      expect(logs[0]).not.toContain("credit");
     }
   });
 
@@ -517,16 +536,18 @@ describe("runAdminCli", () => {
         {
           id: "u-bidder",
           address: "BidderWallet111",
-          usdtBalance: 0,
           tradeTokenBalance: 500,
+          bonusBalance: 200,
+          bonusGranted: true,
           createdAt: now,
           updatedAt: now,
         },
         {
           id: "u-asker",
           address: "AskerWallet222",
-          usdtBalance: 0,
           tradeTokenBalance: 100,
+          bonusBalance: 0,
+          bonusGranted: true,
           createdAt: now,
           updatedAt: now,
         },
@@ -546,6 +567,7 @@ describe("runAdminCli", () => {
                 qty: 4,
                 originalQty: 4,
                 createdAt: now.toISOString(),
+                bonusEscrowed: 240,
               },
             ],
             asks: [
@@ -556,6 +578,7 @@ describe("runAdminCli", () => {
                 qty: 3,
                 originalQty: 3,
                 createdAt: now.toISOString(),
+                bonusCost: 150,
               },
             ],
           },
@@ -595,11 +618,13 @@ describe("runAdminCli", () => {
     ).toBe(0);
     expect(getState().markets[0]?.resolution).toBe("Yes");
     expect(getState().users[0]?.tradeTokenBalance).toBe(500 + 240);
+    expect(getState().users[0]?.bonusBalance).toBe(200 + 240);
     expect(getState().positions[0]).toMatchObject({
       userId: "u-asker",
       marketId: "m-1",
       type: "Yes",
       qty: 3,
+      bonusCost: 150,
     });
     expect(getState().orders.every((o) => o.status === "Cancelled")).toBe(true);
     expect(ioYes.logs[0]).toContain("Cancelled 2 resting order(s).");
@@ -614,37 +639,7 @@ describe("runAdminCli", () => {
     expect(getState().markets[1]?.resolution).toBe("No");
   });
 
-  it("handles credit command with --amount cents and --usd dollars", async () => {
-    const { db, getState } = createMockCliDb();
-
-    // Creates user with cents via --amount
-    const io1 = createScriptedIo();
-    expect(
-      await runAdminCli(
-        ["credit", "--address", "WalletAlice111", "--amount", "2550"],
-        { db, io: io1.io },
-      ),
-    ).toBe(0);
-    expect(getState().users[0]).toMatchObject({
-      address: "WalletAlice111",
-      usdtBalance: 2550,
-      tradeTokenBalance: 0,
-    });
-    expect(io1.logs.join("\n")).toContain("Credited 2550 cents ($25.50 USDT)");
-
-    // Increments existing user via --usd (including decimal precision check like 19.99)
-    const io2 = createScriptedIo();
-    expect(
-      await runAdminCli(
-        ["credit", "--address", "WalletAlice111", "--usd", "19.99"],
-        { db, io: io2.io },
-      ),
-    ).toBe(0);
-    expect(getState().users[0]?.usdtBalance).toBe(4549);
-    expect(getState().users[0]?.tradeTokenBalance).toBe(0);
-  });
-
-  it("supports interactive menu mode (options 1..5)", async () => {
+  it("supports interactive menu mode (options 1..4)", async () => {
     const { db, getState } = createMockCliDb();
 
     // Option 1: post (with Enter for optional resolution criteria -> defaults to description)
@@ -659,33 +654,28 @@ describe("runAdminCli", () => {
     expect(await runAdminCli([], { db, io: io2.io })).toBe(0);
     expect(io2.logs.join("\n")).toContain("Interactive Market");
 
-    // Option 4: credit
-    const io4 = createScriptedIo(["4", "InteractiveWallet1", "1500"]);
-    expect(await runAdminCli([], { db, io: io4.io })).toBe(0);
-    expect(getState().users[0]).toMatchObject({
-      address: "InteractiveWallet1",
-      usdtBalance: 1500,
-      tradeTokenBalance: 0,
-    });
-
     // Option 3: resolve
     const io3 = createScriptedIo(["3", createdId, "No"]);
     expect(await runAdminCli([], { db, io: io3.io })).toBe(0);
     expect(getState().markets[0]?.resolution).toBe("No");
 
-    // Option 5: exit
-    const io5 = createScriptedIo(["5"]);
-    expect(await runAdminCli(["interactive"], { db, io: io5.io })).toBe(0);
-    expect(io5.logs).toContain("Exiting.");
+    // Option 4: exit
+    const io4 = createScriptedIo(["4"]);
+    expect(await runAdminCli(["interactive"], { db, io: io4.io })).toBe(0);
+    expect(io4.logs).toContain("Exiting.");
   });
 
-  it("returns exit code 1 and logs errors on invalid flags, missing args, and unknown commands/options", async () => {
+  it("returns exit code 1 and logs errors on invalid flags, missing args, removed credit command, and unknown options", async () => {
     const { db } = createMockCliDb();
 
     const errorCases: Array<{ argv: string[]; answers?: string[]; match: string }> = [
       {
         argv: ["unknown-cmd"],
         match: 'Unknown command "unknown-cmd"',
+      },
+      {
+        argv: ["credit", "--address", "Wallet1", "--amount", "100"],
+        match: 'Unknown command "credit"',
       },
       {
         argv: ["--bogus"],
@@ -730,42 +720,6 @@ describe("runAdminCli", () => {
       {
         argv: ["resolve", "--id", "nonexistent", "--outcome", "Yes"],
         match: "Market not found",
-      },
-      {
-        argv: ["credit", "--amount", "100"],
-        match: "Missing required --address",
-      },
-      {
-        argv: ["credit", "--address", "Wallet1"],
-        match: "Provide --amount <cents> or --usd <dollars>",
-      },
-      {
-        argv: ["credit", "--address", "Wallet1", "--amount", "100", "--usd", "1"],
-        match: "Provide either --amount <cents> or --usd <dollars>, not both",
-      },
-      {
-        argv: ["credit", "--address", "Wallet1", "--amount", "0"],
-        match: "positive whole integer",
-      },
-      {
-        argv: ["credit", "--address", "Wallet1", "--amount", "-25"],
-        match: "positive whole integer",
-      },
-      {
-        argv: ["credit", "--address", "Wallet1", "--amount", "12.5"],
-        match: "positive whole integer",
-      },
-      {
-        argv: ["credit", "--address", "Wallet1", "--usd", "0.001"],
-        match: "positive cent amount",
-      },
-      {
-        argv: ["credit", "--address", "Wallet1", "--usd", "-3"],
-        match: "--usd must be a positive number",
-      },
-      {
-        argv: ["credit", "--address", "Wallet1", "--amount", "2147483648"],
-        match: "maximum integer limit",
       },
       {
         argv: [],

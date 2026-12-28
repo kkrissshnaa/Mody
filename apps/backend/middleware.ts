@@ -117,6 +117,8 @@ function isUniqueConstraintError(err: unknown): boolean {
   );
 }
 
+export const FIRST_CONNECT_BONUS_CENTS = 10_000;
+
 async function syncDatabaseUser(supabaseUserId: string, address: string) {
   let dbUser = await prisma.user.findFirst({
     where: {
@@ -132,8 +134,9 @@ async function syncDatabaseUser(supabaseUserId: string, address: string) {
         create: {
           id: supabaseUserId,
           address,
-          usdtBalance: 0,
-          tradeTokenBalance: 0,
+          tradeTokenBalance: FIRST_CONNECT_BONUS_CENTS,
+          bonusBalance: FIRST_CONNECT_BONUS_CENTS,
+          bonusGranted: true,
         },
       });
     } catch (err) {
@@ -153,6 +156,23 @@ async function syncDatabaseUser(supabaseUserId: string, address: string) {
     dbUser = await prisma.user.update({
       where: { id: dbUser.id },
       data: { address },
+    });
+  }
+
+  if (!dbUser.bonusGranted) {
+    await prisma.user.updateMany({
+      where: {
+        id: dbUser.id,
+        bonusGranted: false,
+      },
+      data: {
+        bonusGranted: true,
+        tradeTokenBalance: { increment: FIRST_CONNECT_BONUS_CENTS },
+        bonusBalance: { increment: FIRST_CONNECT_BONUS_CENTS },
+      },
+    });
+    dbUser = await prisma.user.findUniqueOrThrow({
+      where: { id: dbUser.id },
     });
   }
 

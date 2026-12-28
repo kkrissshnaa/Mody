@@ -11,25 +11,29 @@ datasource db {
 }
 
 model User {
-  id                String            @id @default(uuid())
-  address           String            @unique
-  usdtBalance       Int               @default(0)
-  tradeTokenBalance Int               @default(0)
+  id                String           @id @default(uuid())
+  address           String           @unique
+  username          String?
+  tradeTokenBalance Int              @default(0)
+  bonusBalance      Int              @default(0)
+  bonusGranted      Boolean          @default(false)
   positions         Position[]
   orders            OrderHistory[]
-  conversions       TokenConversion[]
-  markets           Market[]          @relation("MarketCreator")
-  createdAt         DateTime          @default(now())
-  updatedAt         DateTime          @updatedAt
+  walletTransfers   WalletTransfer[]
+  markets           Market[]         @relation("MarketCreator")
+  createdAt         DateTime         @default(now())
+  updatedAt         DateTime         @updatedAt
 }
 
-model TokenConversion {
-  id        String              @id @default(uuid())
-  userId    String
-  direction ConversionDirection
-  amount    Int
-  createdAt DateTime            @default(now())
-  user      User                @relation(fields: [userId], references: [id])
+model WalletTransfer {
+  id            String            @id @default(uuid())
+  userId        String
+  direction     TransferDirection
+  asset         String            @default("USDT")
+  amount        Int
+  walletAddress String
+  createdAt     DateTime          @default(now())
+  user          User              @relation(fields: [userId], references: [id])
 
   @@index([userId, createdAt])
 }
@@ -52,13 +56,14 @@ model Market {
 }
 
 model Position {
-  id       String       @id @default(uuid())
-  userId   String
-  marketId String
-  type     PositionType
-  qty      Int          @default(0)
-  user     User         @relation(fields: [userId], references: [id])
-  market   Market       @relation(fields: [marketId], references: [id])
+  id        String       @id @default(uuid())
+  userId    String
+  marketId  String
+  type      PositionType
+  qty       Int          @default(0)
+  bonusCost Int          @default(0)
+  user      User         @relation(fields: [userId], references: [id])
+  market    Market       @relation(fields: [marketId], references: [id])
 
   @@unique([userId, marketId, type])
 }
@@ -82,9 +87,9 @@ model OrderHistory {
   @@index([marketId])
 }
 
-enum ConversionDirection {
-  UsdtToTradeToken
-  TradeTokenToUsdt
+enum TransferDirection {
+  DepositFromWallet
+  WithdrawToWallet
 }
 
 enum OrderType {
