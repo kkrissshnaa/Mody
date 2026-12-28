@@ -29,13 +29,16 @@ model WalletTransfer {
   id            String            @id @default(uuid())
   userId        String
   direction     TransferDirection
+  status        TransferStatus    @default(Confirmed)
   asset         String            @default("USDT")
   amount        Int
   walletAddress String
+  reason        String?
   createdAt     DateTime          @default(now())
   user          User              @relation(fields: [userId], references: [id])
 
   @@index([userId, createdAt])
+  @@index([userId, direction, status])
 }
 
 model Market {
@@ -90,6 +93,12 @@ model OrderHistory {
 enum TransferDirection {
   DepositFromWallet
   WithdrawToWallet
+}
+
+enum TransferStatus {
+  Pending
+  Confirmed
+  Refunded
 }
 
 enum OrderType {

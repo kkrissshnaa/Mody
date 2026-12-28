@@ -214,6 +214,39 @@ export function parseWalletSendPayload(
   return { asset, amount, toAddress };
 }
 
+export function parseWalletTransferConfirmPayload(rawBody: unknown) {
+  const body = ensurePlainObject(rawBody);
+  const transferId = parseNonEmptyString(body.transferId, "transferId");
+
+  let signature: string | undefined;
+  if (body.signature !== undefined && body.signature !== null) {
+    signature = parseNonEmptyString(body.signature, "signature", 512);
+  }
+
+  return { transferId, signature };
+}
+
+export function parseWalletTransferRefundPayload(rawBody: unknown) {
+  const body = ensurePlainObject(rawBody);
+  const transferId = parseNonEmptyString(body.transferId, "transferId");
+
+  let reason = "Wallet transaction was not confirmed";
+  if (body.reason !== undefined && body.reason !== null) {
+    if (typeof body.reason !== "string") {
+      throw new HttpError(400, "reason must be a string");
+    }
+    const trimmed = body.reason.trim();
+    if (trimmed.length > 500) {
+      throw new HttpError(400, "reason must be at most 500 characters");
+    }
+    if (trimmed.length > 0) {
+      reason = trimmed;
+    }
+  }
+
+  return { transferId, reason };
+}
+
 export function parseTransferDirection(raw: unknown): TransferDirection {
   if (
     raw === TransferDirection.DepositFromWallet ||
@@ -320,6 +353,53 @@ export function parseUpdateUsernamePayload(body: unknown): {
   return { username: trimmed };
 }
 
+const VALID_ORDER_STATUSES = new Set<string>([
+  OrderStatus.Open,
+  OrderStatus.Partial,
+  OrderStatus.Filled,
+  OrderStatus.Cancelled,
+]);
+
+function isValidOrderStatus(value: string): value is OrderStatus {
+  return VALID_ORDER_STATUSES.has(value);
+}
+
+function parseStatusList(raw: unknown): OrderStatus[] | undefined {
+  if (raw === undefined || raw === "") {
+    return undefined;
+  }
+
+  let tokens: string[];
+  if (typeof raw === "string") {
+    const trimmed = raw.trim();
+    if (!trimmed) {
+      throw new HttpError(400, "Invalid status filter");
+    }
+    tokens = trimmed.split(",").map((part) => part.trim());
+  } else if (Array.isArray(raw)) {
+    if (raw.length === 0) {
+      throw new HttpError(400, "Invalid status filter");
+    }
+    tokens = [];
+    for (const item of raw) {
+      if (typeof item !== "string" || !item.trim()) {
+        throw new HttpError(400, "Invalid status filter");
+      }
+      for (const part of item.split(",")) {
+        tokens.push(part.trim());
+      }
+    }
+  } else {
+    throw new HttpError(400, "Invalid status filter");
+  }
+
+  if (tokens.length === 0 || tokens.some((token) => !isValidOrderStatus(token))) {
+    throw new HttpError(400, "Invalid status filter");
+  }
+
+  return Array.from(new Set(tokens as OrderStatus[]));
+}
+
 export function parseHistoryQuery(source: Record<string, unknown>) {
   const marketId = parseOptionalString(source.marketId);
 
@@ -337,21 +417,10 @@ export function parseHistoryQuery(source: Record<string, unknown>) {
     }
   }
 
-  let status: OrderStatus | undefined;
-  if (source.status !== undefined && source.status !== "") {
-    if (
-      source.status === OrderStatus.Open ||
-      source.status === OrderStatus.Partial ||
-      source.status === OrderStatus.Filled ||
-      source.status === OrderStatus.Cancelled
-    ) {
-      status = source.status;
-    } else {
-      throw new HttpError(400, "Invalid status filter");
-    }
-  }
+  const statuses = parseStatusList(source.status);
+  const status = statuses?.length === 1 ? statuses[0] : undefined;
 
   const { limit, offset } = parsePaginationQuery(source);
 
-  return { marketId, orderType, status, limit, offset };
+  return { marketId, orderType, status, statuses, limit, offset };
 }

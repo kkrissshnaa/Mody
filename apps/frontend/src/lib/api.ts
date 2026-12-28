@@ -22,7 +22,11 @@ import type {
   UserProfile,
   WalletAddPayload,
   WalletAddResponse,
+  WalletSendConfirmPayload,
+  WalletSendConfirmResponse,
   WalletSendPayload,
+  WalletSendRefundPayload,
+  WalletSendRefundResponse,
   WalletSendResponse,
   WalletTransfersQueryParams,
   WalletTransfersResponse,
@@ -119,6 +123,34 @@ export async function sendWalletUsdt(
   return data;
 }
 
+export async function confirmWalletSend(
+  token: string,
+  payload: WalletSendConfirmPayload,
+): Promise<WalletSendConfirmResponse> {
+  const { data } = await apiClient.post<WalletSendConfirmResponse>(
+    "/wallet/send/confirm",
+    payload,
+    {
+      headers: buildAuthHeaders(token),
+    },
+  );
+  return data;
+}
+
+export async function refundWalletSend(
+  token: string,
+  payload: WalletSendRefundPayload,
+): Promise<WalletSendRefundResponse> {
+  const { data } = await apiClient.post<WalletSendRefundResponse>(
+    "/wallet/send/refund",
+    payload,
+    {
+      headers: buildAuthHeaders(token),
+    },
+  );
+  return data;
+}
+
 export async function getWalletTransfers(
   token: string,
   params?: WalletTransfersQueryParams,
@@ -192,9 +224,26 @@ export async function getHistory(
   token: string,
   params?: HistoryQueryParams,
 ): Promise<HistoryResponse> {
+  const query: Record<string, string | number> = {};
+  if (params?.marketId?.trim()) {
+    query.marketId = params.marketId.trim();
+  }
+  if (params?.orderType) {
+    query.orderType = params.orderType;
+  }
+  if (params?.status?.trim()) {
+    query.status = params.status.trim();
+  }
+  if (typeof params?.limit === "number") {
+    query.limit = params.limit;
+  }
+  if (typeof params?.offset === "number") {
+    query.offset = params.offset;
+  }
+
   const { data } = await apiClient.get<HistoryResponse>("/history", {
     headers: buildAuthHeaders(token),
-    params,
+    params: Object.keys(query).length > 0 ? query : undefined,
   });
   return data;
 }

@@ -32,11 +32,16 @@ import type {
   Position,
   PositionType,
   TransferDirection,
+  TransferStatus,
   UserProfile,
   WalletAddPayload,
   WalletSendPayload,
   WalletTransfer as WalletTransferRecord,
 } from "../types/market";
+import {
+  DropdownSelect,
+  type DropdownSelectOption,
+} from "./DropdownSelect";
 import {
   type WalletActionResult,
   WalletTransfer,
@@ -64,6 +69,7 @@ interface UserWindowProps {
   onUpdateUsername: (username: string | null) => Promise<UserProfile>;
   onAddUsdt: (payload: WalletAddPayload) => Promise<WalletActionResult>;
   onSendUsdt: (payload: WalletSendPayload) => Promise<WalletActionResult>;
+  onRefundPendingWithdraw: (transferId: string) => Promise<void>;
   onCancelOrder: (payload: CancelOrderPayload) => Promise<void>;
   onRedeemShares: (marketId: string) => Promise<void>;
   onOpenMarket: (marketId: string) => void;
@@ -97,6 +103,26 @@ const ORDER_STATUSES: ReadonlyArray<OrderStatus> = [
   "Cancelled",
 ];
 
+const ORDER_TYPE_OPTIONS: ReadonlyArray<DropdownSelectOption<"" | OrderType>> = [
+  { value: "", label: "All Types" },
+  ...ORDER_TYPES.map((type) => ({ value: type, label: type })),
+];
+
+const ORDER_STATUS_OPTIONS: ReadonlyArray<
+  DropdownSelectOption<"" | OrderStatus>
+> = [
+  { value: "", label: "All Statuses" },
+  ...ORDER_STATUSES.map((status) => ({ value: status, label: status })),
+];
+
+const TRANSFER_DIRECTION_OPTIONS: ReadonlyArray<
+  DropdownSelectOption<"" | TransferDirection>
+> = [
+  { value: "", label: "All Transfers" },
+  { value: "DepositFromWallet", label: "Added USDT" },
+  { value: "WithdrawToWallet", label: "Sent USDT" },
+];
+
 function hasControlChars(value: string): boolean {
   for (let i = 0; i < value.length; i += 1) {
     const code = value.charCodeAt(i);
@@ -120,8 +146,10 @@ function getTransferBadgeClass(direction: TransferDirection): string {
     : "pm-badge pm-badge--partial";
 }
 
-function formatCompactTransferDirection(direction: TransferDirection): string {
-  return direction === "DepositFromWallet" ? "Added USDT" : "Sent USDT";
+function getTransferStatusBadgeClass(status?: TransferStatus): string {
+  if (status === "Pending") return "pm-badge pm-badge--partial";
+  if (status === "Refunded") return "pm-badge pm-badge--cancelled";
+  return "pm-badge pm-badge--yes";
 }
 
 interface CompactOutcomeBookProps {
@@ -309,6 +337,7 @@ export function UserWindow({
   onUpdateUsername,
   onAddUsdt,
   onSendUsdt,
+  onRefundPendingWithdraw,
   onCancelOrder,
   onRedeemShares,
   onOpenMarket,
@@ -327,6 +356,9 @@ export function UserWindow({
 
   const [localRefreshTick, setLocalRefreshTick] = useState(0);
   const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(
+    null,
+  );
+  const [refundingTransferId, setRefundingTransferId] = useState<string | null>(
     null,
   );
   const [refreshingAll, setRefreshingAll] = useState(false);
@@ -483,6 +515,15 @@ export function UserWindow({
     return { totalShares: shares, redeemableCents: claimable };
   }, [positions]);
 
+  const marketOptions = useMemo<ReadonlyArray<DropdownSelectOption<string>>>(
+    () =>
+      markets.map((market) => ({
+        value: market.id,
+        label: market.title,
+      })),
+    [markets],
+  );
+
   const resolvedAddress = profile?.address ?? address;
   const savedUsername = profile?.username?.trim() || null;
   const accountHeading = savedUsername
@@ -625,6 +666,10 @@ export function UserWindow({
   };
 
   const submitUsername = async (rawValue: string | null) => {
+    if (savingUsername) {
+      return;
+    }
+
     const normalized =
       rawValue === null
         ? null
@@ -632,17 +677,16 @@ export function UserWindow({
           ? null
           : rawValue.trim();
 
-    if (normalized !== null) {
-      if (hasControlChars(normalized)) {
-        setUsernameError("Username cannot contain control characters.");
-        return;
-      }
-      if (normalized.length > MAX_USERNAME_LENGTH) {
-        setUsernameError(
-          `Username must be ${MAX_USERNAME_LENGTH} characters or fewer.`,
-        );
-        return;
-      }
+    if (rawValue !== null && hasControlChars(rawValue)) {
+      setUsernameError("Username cannot contain control characters.");
+      return;
+    }
+
+    if (normalized !== null && normalized.length > MAX_USERNAME_LENGTH) {
+      setUsernameError(
+        `Username must be ${MAX_USERNAME_LENGTH} characters or fewer.`,
+      );
+      return;
     }
 
     setSavingUsername(true);
@@ -692,6 +736,16 @@ export function UserWindow({
     await onRedeemShares(marketId);
   };
 
+  const handleRefundTransfer = async (transferId: string) => {
+    setRefundingTransferId(transferId);
+    try {
+      await onRefundPendingWithdraw(transferId);
+      setLocalRefreshTick((prev) => prev + 1);
+    } finally {
+      setRefundingTransferId(null);
+    }
+  };
+
   return (
     <section className="pm-stack" aria-label="User Window">
       <div className="pm-user-window-header">
@@ -708,17 +762,34 @@ export function UserWindow({
           <div className="pm-stack-sm" style={{ gap: 4, minWidth: 0 }}>
             <div className="pm-row" style={{ gap: 8, flexWrap: "wrap" }}>
               <h1 style={{ fontSize: 18 }}>{accountHeading}</h1>
-              <span className="pm-badge pm-badge--open">Connected</span>
-              {!editingUsername && (
-                <button
-                  type="button"
-                  className="pm-btn pm-btn--ghost pm-btn--xs"
-                  onClick={handleStartEditUsername}
-                  disabled={!profile}
+              <button
+                type="button"
+                className="pm-icon-btn pm-edit-username-btn"
+                aria-label={savedUsername ? "Edit username" : "Set username"}
+                title={savedUsername ? "Edit username" : "Set username"}
+                aria-expanded={editingUsername}
+                onClick={() => {
+                  if (editingUsername) {
+                    handleCancelEditUsername();
+                  } else {
+                    handleStartEditUsername();
+                  }
+                }}
+              >
+                <svg
+                  viewBox="0 0 24 24"
+                  fill="none"
+                  stroke="currentColor"
+                  strokeWidth={2}
+                  strokeLinecap="round"
+                  strokeLinejoin="round"
+                  aria-hidden="true"
                 >
-                  {savedUsername ? "Edit username" : "Set username"}
-                </button>
-              )}
+                  <path d="M17 3a2.85 2.83 0 1 1 4 4L7.5 20.5 2 22l1.5-5.5Z" />
+                  <path d="m15 5 4 4" />
+                </svg>
+              </button>
+              <span className="pm-badge pm-badge--open">Connected</span>
             </div>
 
             {editingUsername && (
@@ -825,6 +896,43 @@ export function UserWindow({
           >
             {disconnecting ? "Disconnecting…" : "Disconnect Wallet"}
           </button>
+        </div>
+      </div>
+
+      <div className="pm-stat-grid">
+        <div className="pm-stat-card">
+          <span className="pm-stat-label">Trading Tokens</span>
+          <span className="pm-stat-value text-yes">
+            {formatCents(profile?.tradeTokenBalance)}
+          </span>
+          <span className="text-xs text-muted tabular-nums">
+            {formatTokens(profile?.tradeTokenBalance)} tokens for betting
+            &amp; splits
+          </span>
+        </div>
+
+        <div className="pm-stat-card">
+          <span className="pm-stat-label">
+            Transferable to Wallet (USDT)
+          </span>
+          <span className="pm-stat-value">
+            {formatCents(profile?.withdrawableBalance)}
+          </span>
+          <span className="text-xs text-muted">
+            Added USDT &amp; realized profits
+          </span>
+        </div>
+
+        <div className="pm-stat-card">
+          <span className="pm-stat-label">
+            Betting Bonus (Non-Transferable)
+          </span>
+          <span className="pm-stat-value">
+            {formatCents(profile?.bonusBalance)}
+          </span>
+          <span className="text-xs text-muted">
+            Non-transferable · bet to unlock profits
+          </span>
         </div>
       </div>
 
@@ -993,29 +1101,16 @@ export function UserWindow({
               </div>
 
               <div className="pm-row" style={{ gap: 8, flexWrap: "wrap" }}>
-                <select
-                  className="pm-select"
-                  style={{
-                    width: "auto",
-                    minWidth: 180,
-                    maxWidth: 260,
-                    height: 32,
-                  }}
-                  aria-label="Select market for orderbook"
+                <DropdownSelect
+                  ariaLabel="Select market for orderbook"
+                  size="sm"
+                  style={{ width: "auto", minWidth: 180, maxWidth: 260 }}
+                  options={marketOptions}
                   value={selectedOrderbookMarket?.id ?? ""}
+                  placeholder="No markets available"
                   disabled={markets.length === 0}
-                  onChange={(e) => onSelectMarket(e.target.value)}
-                >
-                  {markets.length === 0 ? (
-                    <option value="">No markets available</option>
-                  ) : (
-                    markets.map((market) => (
-                      <option key={market.id} value={market.id}>
-                        {market.title}
-                      </option>
-                    ))
-                  )}
-                </select>
+                  onChange={onSelectMarket}
+                />
 
                 <button
                   type="button"
@@ -1104,41 +1199,29 @@ export function UserWindow({
               </div>
 
               <div className="pm-row" style={{ flexWrap: "wrap" }}>
-                <select
-                  className="pm-select"
-                  style={{ width: 132, height: 32 }}
-                  aria-label="Filter by order type"
+                <DropdownSelect<"" | OrderType>
+                  ariaLabel="Filter by order type"
+                  size="sm"
+                  style={{ width: 132 }}
+                  options={ORDER_TYPE_OPTIONS}
                   value={orderTypeFilter}
-                  onChange={(e) => {
+                  onChange={(nextOrderType) => {
                     setOffset(0);
-                    setOrderTypeFilter(e.target.value as "" | OrderType);
+                    setOrderTypeFilter(nextOrderType);
                   }}
-                >
-                  <option value="">All Types</option>
-                  {ORDER_TYPES.map((type) => (
-                    <option key={type} value={type}>
-                      {type}
-                    </option>
-                  ))}
-                </select>
+                />
 
-                <select
-                  className="pm-select"
-                  style={{ width: 140, height: 32 }}
-                  aria-label="Filter by order status"
+                <DropdownSelect<"" | OrderStatus>
+                  ariaLabel="Filter by order status"
+                  size="sm"
+                  style={{ width: 140 }}
+                  options={ORDER_STATUS_OPTIONS}
                   value={statusFilter}
-                  onChange={(e) => {
+                  onChange={(nextStatus) => {
                     setOffset(0);
-                    setStatusFilter(e.target.value as "" | OrderStatus);
+                    setStatusFilter(nextStatus);
                   }}
-                >
-                  <option value="">All Statuses</option>
-                  {ORDER_STATUSES.map((status) => (
-                    <option key={status} value={status}>
-                      {status}
-                    </option>
-                  ))}
-                </select>
+                />
 
                 {(orderTypeFilter !== "" || statusFilter !== "") && (
                   <button
@@ -1305,43 +1388,6 @@ export function UserWindow({
         </div>
 
         <aside className="pm-user-col-side" aria-label="Wallet">
-          <div className="pm-stat-grid">
-            <div className="pm-stat-card">
-              <span className="pm-stat-label">Trading Tokens</span>
-              <span className="pm-stat-value text-yes">
-                {formatCents(profile?.tradeTokenBalance)}
-              </span>
-              <span className="text-xs text-muted tabular-nums">
-                {formatTokens(profile?.tradeTokenBalance)} tokens for betting
-                &amp; splits
-              </span>
-            </div>
-
-            <div className="pm-stat-card">
-              <span className="pm-stat-label">
-                Transferable to Wallet (USDT)
-              </span>
-              <span className="pm-stat-value">
-                {formatCents(profile?.withdrawableBalance)}
-              </span>
-              <span className="text-xs text-muted">
-                Added USDT &amp; realized profits
-              </span>
-            </div>
-
-            <div className="pm-stat-card">
-              <span className="pm-stat-label">
-                Betting Bonus (Non-Transferable)
-              </span>
-              <span className="pm-stat-value">
-                {formatCents(profile?.bonusBalance)}
-              </span>
-              <span className="text-xs text-muted">
-                Non-transferable · bet to unlock profits
-              </span>
-            </div>
-          </div>
-
           <WalletTransfer
             key={walletTransferKey}
             isConnected={isConnected}
@@ -1370,22 +1416,17 @@ export function UserWindow({
               </div>
 
               <div className="pm-row" style={{ gap: 6, flexWrap: "wrap" }}>
-                <select
-                  className="pm-select"
-                  style={{ width: "auto", minWidth: 132, height: 30 }}
-                  aria-label="Filter by transfer direction"
+                <DropdownSelect<"" | TransferDirection>
+                  ariaLabel="Filter by transfer direction"
+                  size="xs"
+                  style={{ width: "auto", minWidth: 132 }}
+                  options={TRANSFER_DIRECTION_OPTIONS}
                   value={transferDirectionFilter}
-                  onChange={(e) => {
+                  onChange={(nextDirection) => {
                     setTransferOffset(0);
-                    setTransferDirectionFilter(
-                      e.target.value as "" | TransferDirection,
-                    );
+                    setTransferDirectionFilter(nextDirection);
                   }}
-                >
-                  <option value="">All Transfers</option>
-                  <option value="DepositFromWallet">Added USDT</option>
-                  <option value="WithdrawToWallet">Sent USDT</option>
-                </select>
+                />
 
                 {transferDirectionFilter !== "" && (
                   <button
@@ -1428,19 +1469,37 @@ export function UserWindow({
                     {transfers.map((transfer) => {
                       const isDeposit =
                         transfer.direction === "DepositFromWallet";
+                      const status = transfer.status ?? "Confirmed";
+                      const isPendingWithdraw =
+                        !isDeposit && status === "Pending";
+                      const isRefunded = status === "Refunded";
+                      const isRefunding = refundingTransferId === transfer.id;
                       return (
                         <tr key={transfer.id}>
                           <td className="pm-td">
                             <div className="pm-stack-sm" style={{ gap: 3 }}>
-                              <span
-                                className={getTransferBadgeClass(
-                                  transfer.direction,
-                                )}
+                              <div
+                                className="pm-row"
+                                style={{ gap: 4, flexWrap: "wrap" }}
                               >
-                                {formatCompactTransferDirection(
-                                  transfer.direction,
+                                <span
+                                  className={getTransferBadgeClass(
+                                    transfer.direction,
+                                  )}
+                                >
+                                  {isDeposit ? "Added USDT" : "Sent USDT"}
+                                </span>
+                                {(!isDeposit || status !== "Confirmed") && (
+                                  <span
+                                    className={getTransferStatusBadgeClass(
+                                      status,
+                                    )}
+                                    title={transfer.reason ?? undefined}
+                                  >
+                                    {status}
+                                  </span>
                                 )}
-                              </span>
+                              </div>
                               <span className="text-xs text-muted">
                                 {formatDateTime(transfer.createdAt)}
                               </span>
@@ -1453,20 +1512,38 @@ export function UserWindow({
                             {formatAddress(transfer.walletAddress, 4, 4)}
                           </td>
                           <td className="pm-td pm-td--num">
-                            <div className="pm-stack-sm" style={{ gap: 2 }}>
+                            <div className="pm-stack-sm" style={{ gap: 4 }}>
                               <span
                                 className={
                                   isDeposit
                                     ? "text-yes font-semibold"
-                                    : "text-ink font-semibold"
+                                    : isRefunded
+                                      ? "text-muted font-semibold"
+                                      : "text-ink font-semibold"
                                 }
                               >
-                                {isDeposit ? "+" : "-"}
+                                {isDeposit ? "+" : isRefunded ? "" : "-"}
                                 {formatCents(transfer.amount)}
                               </span>
                               <span className="text-xs text-muted">
-                                {isDeposit ? "Tokens" : transfer.asset}
+                                {isDeposit
+                                  ? "Tokens"
+                                  : isRefunded
+                                    ? "Refunded"
+                                    : transfer.asset}
                               </span>
+                              {isPendingWithdraw && (
+                                <button
+                                  type="button"
+                                  className="pm-btn pm-btn--secondary pm-btn--xs"
+                                  disabled={isRefunding}
+                                  onClick={() =>
+                                    void handleRefundTransfer(transfer.id)
+                                  }
+                                >
+                                  {isRefunding ? "Refunding…" : "Refund"}
+                                </button>
+                              )}
                             </div>
                           </td>
                         </tr>

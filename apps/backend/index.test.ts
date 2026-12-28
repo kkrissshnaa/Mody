@@ -22,6 +22,7 @@ process.env.DATABASE_URL = "postgresql://user:pass@localhost:5432/test";
 process.env.ADMIN_ADDRESSES = DEFAULT_TEST_ADMIN_ADDRESS;
 
 type MockTransferDirection = "DepositFromWallet" | "WithdrawToWallet";
+type MockTransferStatus = "Pending" | "Confirmed" | "Refunded";
 
 interface MockUser {
   id: string;
@@ -38,9 +39,11 @@ interface MockWalletTransfer {
   id: string;
   userId: string;
   direction: MockTransferDirection;
+  status: MockTransferStatus;
   asset: string;
   amount: number;
   walletAddress: string;
+  reason: string | null;
   createdAt: Date;
 }
 
@@ -100,6 +103,10 @@ interface UserSelect {
 
 type BalanceMutation = number | { increment?: number; decrement?: number };
 
+type MarketIncludeOption = {
+  market?: boolean | { select?: Record<string, boolean> };
+};
+
 const authState: {
   tokens: Record<
     string,
@@ -110,6 +117,7 @@ const authState: {
         identities?: Array<{ identity_data?: Record<string, unknown> }>;
       } | null;
       error: Error | null;
+      delayMs?: number;
     }
   >;
 } = {
@@ -125,6 +133,11 @@ let dbState: DbState = {
 };
 
 let rawQueries: string[] = [];
+let supabaseGetUserCalls = 0;
+let userFindFirstCalls = 0;
+let userFindUniqueCalls = 0;
+let lastPositionInclude: MarketIncludeOption | undefined;
+let lastOrderHistoryInclude: MarketIncludeOption | undefined;
 let txQueue = Promise.resolve();
 let idCounter = 1;
 
@@ -176,6 +189,27 @@ function totalUserTradeTokens(): number {
   return dbState.users.reduce((sum, user) => sum + user.tradeTokenBalance, 0);
 }
 
+function pickMarketInclude(
+  market: MockMarket | null,
+  include?: MarketIncludeOption,
+) {
+  if (!market) return null;
+  if (
+    include?.market &&
+    typeof include.market === "object" &&
+    include.market.select
+  ) {
+    const selected: Record<string, unknown> = {};
+    for (const [key, enabled] of Object.entries(include.market.select)) {
+      if (enabled && key in market) {
+        selected[key] = market[key as keyof MockMarket];
+      }
+    }
+    return selected;
+  }
+  return market;
+}
+
 const mockPrismaTables = {
   $queryRaw: async (strings: TemplateStringsArray) => {
     rawQueries.push(strings.join("?"));
@@ -185,23 +219,28 @@ const mockPrismaTables = {
   user: {
     findFirst: async ({
       where,
+      select,
     }: {
       where: { OR?: Array<{ id?: string; address?: string }> };
+      select?: UserSelect;
     }) => {
+      userFindFirstCalls += 1;
       const clauses = where.OR ?? [];
-      return (
+      const user =
         dbState.users.find((u) =>
           clauses.some(
             (c) =>
               (c.id && u.id === c.id) || (c.address && u.address === c.address),
           ),
-        ) ?? null
-      );
+        ) ?? null;
+      if (!user) return null;
+      return pickUserFields(user, select);
     },
     upsert: async ({
       where,
       update,
       create,
+      select,
     }: {
       where: { id: string };
       update?: { address?: string; username?: string | null };
@@ -213,6 +252,7 @@ const mockPrismaTables = {
         bonusBalance?: number;
         bonusGranted?: boolean;
       };
+      select?: UserSelect;
     }) => {
       let existing = dbState.users.find((u) => u.id === where.id);
       if (!existing) {
@@ -238,7 +278,7 @@ const mockPrismaTables = {
           existing.updatedAt = new Date();
         }
       }
-      return existing;
+      return pickUserFields(existing, select);
     },
     update: async ({
       where,
@@ -331,6 +371,7 @@ const mockPrismaTables = {
       where: { id?: string; address?: string };
       select?: UserSelect;
     }) => {
+      userFindUniqueCalls += 1;
       const user =
         dbState.users.find(
           (u) =>
@@ -360,22 +401,99 @@ const mockPrismaTables = {
       data: {
         userId: string;
         direction: MockTransferDirection;
+        status?: MockTransferStatus;
         asset: string;
         amount: number;
         walletAddress: string;
+        reason?: string | null;
       };
     }) => {
       const transfer: MockWalletTransfer = {
         id: `txfr-${idCounter++}`,
         userId: data.userId,
         direction: data.direction,
+        status: data.status ?? "Confirmed",
         asset: data.asset,
         amount: data.amount,
         walletAddress: data.walletAddress,
+        reason: data.reason ?? null,
         createdAt: nextTimestamp(),
       };
       dbState.walletTransfers.push(transfer);
       return transfer;
+    },
+    findFirst: async ({
+      where,
+    }: {
+      where: {
+        id?: string;
+        userId?: string;
+        direction?: MockTransferDirection;
+      };
+    }) => {
+      return (
+        dbState.walletTransfers.find((t) => {
+          if (where.id !== undefined && t.id !== where.id) return false;
+          if (where.userId !== undefined && t.userId !== where.userId) {
+            return false;
+          }
+          if (where.direction !== undefined && t.direction !== where.direction) {
+            return false;
+          }
+          return true;
+        }) ?? null
+      );
+    },
+    findUniqueOrThrow: async ({ where }: { where: { id: string } }) => {
+      const found = dbState.walletTransfers.find((t) => t.id === where.id);
+      if (!found) {
+        throw new Error("WalletTransfer not found");
+      }
+      return found;
+    },
+    updateMany: async ({
+      where,
+      data,
+    }: {
+      where: {
+        id?: string;
+        userId?: string;
+        direction?: MockTransferDirection;
+        status?: MockTransferStatus;
+        createdAt?: { lt?: Date };
+      };
+      data: {
+        status?: MockTransferStatus;
+        reason?: string | null;
+      };
+    }) => {
+      let count = 0;
+      for (const transfer of dbState.walletTransfers) {
+        if (where.id !== undefined && transfer.id !== where.id) continue;
+        if (where.userId !== undefined && transfer.userId !== where.userId) {
+          continue;
+        }
+        if (
+          where.direction !== undefined &&
+          transfer.direction !== where.direction
+        ) {
+          continue;
+        }
+        if (where.status !== undefined && transfer.status !== where.status) {
+          continue;
+        }
+        if (
+          where.createdAt?.lt &&
+          !(transfer.createdAt.getTime() < where.createdAt.lt.getTime())
+        ) {
+          continue;
+        }
+
+        if (data.status !== undefined) transfer.status = data.status;
+        if (data.reason !== undefined) transfer.reason = data.reason;
+        count += 1;
+      }
+      return { count };
     },
     findMany: async ({
       where,
@@ -385,6 +503,8 @@ const mockPrismaTables = {
       where: {
         userId: string;
         direction?: MockTransferDirection;
+        status?: MockTransferStatus;
+        createdAt?: { lt?: Date };
       };
       take?: number;
       skip?: number;
@@ -393,6 +513,13 @@ const mockPrismaTables = {
         .filter((t) => {
           if (t.userId !== where.userId) return false;
           if (where.direction && t.direction !== where.direction) return false;
+          if (where.status && t.status !== where.status) return false;
+          if (
+            where.createdAt?.lt &&
+            !(t.createdAt.getTime() < where.createdAt.lt.getTime())
+          ) {
+            return false;
+          }
           return true;
         })
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
@@ -415,8 +542,10 @@ const mockPrismaTables = {
     },
     findMany: async ({
       where,
+      include,
     }: {
       where?: { resolution?: null | { not: null } };
+      include?: { _count?: { select?: { orders?: boolean } } };
     } = {}) => {
       return dbState.markets
         .filter((m) => {
@@ -424,7 +553,19 @@ const mockPrismaTables = {
           if (where.resolution === null) return m.resolution === null;
           return m.resolution !== null;
         })
-        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+        .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
+        .map((m) => {
+          if (!include?._count?.select?.orders) {
+            return m;
+          }
+          const orders = dbState.orders.filter(
+            (o) => o.marketId === m.id,
+          ).length;
+          return {
+            ...m,
+            _count: { orders },
+          };
+        });
     },
     findUnique: async ({ where }: { where: { id: string } }) =>
       dbState.markets.find((m) => m.id === where.id) ?? null,
@@ -671,10 +812,13 @@ const mockPrismaTables = {
     },
     findMany: async ({
       where,
+      include,
     }: {
       where: { userId: string; marketId?: string; qty?: { gt: number } };
-    }) =>
-      dbState.positions
+      include?: MarketIncludeOption;
+    }) => {
+      lastPositionInclude = include;
+      return dbState.positions
         .filter((p) => {
           if (p.userId !== where.userId) return false;
           if (where.marketId && p.marketId !== where.marketId) return false;
@@ -683,8 +827,12 @@ const mockPrismaTables = {
         })
         .map((p) => ({
           ...p,
-          market: dbState.markets.find((m) => m.id === p.marketId) ?? null,
-        })),
+          market: pickMarketInclude(
+            dbState.markets.find((m) => m.id === p.marketId) ?? null,
+            include,
+          ),
+        }));
+    },
   },
   orderHistory: {
     create: async ({
@@ -734,6 +882,7 @@ const mockPrismaTables = {
     },
     findMany: async ({
       where,
+      include,
       take,
       skip,
     }: {
@@ -741,17 +890,32 @@ const mockPrismaTables = {
         userId: string;
         marketId?: string;
         orderType?: MockOrder["orderType"];
-        status?: MockOrder["status"];
+        status?:
+          | MockOrder["status"]
+          | { in?: MockOrder["status"][]; equals?: MockOrder["status"] };
       };
+      include?: MarketIncludeOption;
       take?: number;
       skip?: number;
     }) => {
+      lastOrderHistoryInclude = include;
       const filtered = dbState.orders
         .filter((o) => {
           if (o.userId !== where.userId) return false;
           if (where.marketId && o.marketId !== where.marketId) return false;
           if (where.orderType && o.orderType !== where.orderType) return false;
-          if (where.status && o.status !== where.status) return false;
+          if (where.status) {
+            if (typeof where.status === "string") {
+              if (o.status !== where.status) return false;
+            } else if (where.status.in) {
+              if (!where.status.in.includes(o.status)) return false;
+            } else if (
+              where.status.equals &&
+              o.status !== where.status.equals
+            ) {
+              return false;
+            }
+          }
           return true;
         })
         .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime())
@@ -759,7 +923,10 @@ const mockPrismaTables = {
 
       return filtered.map((o) => ({
         ...o,
-        market: dbState.markets.find((m) => m.id === o.marketId) ?? null,
+        market: pickMarketInclude(
+          dbState.markets.find((m) => m.id === o.marketId) ?? null,
+          include,
+        ),
       }));
     },
   },
@@ -807,7 +974,11 @@ void mock.module("@supabase/supabase-js", () => ({
   createClient: () => ({
     auth: {
       getUser: async (token?: string) => {
+        supabaseGetUserCalls += 1;
         const entry = token ? authState.tokens[token] : undefined;
+        if (entry?.delayMs && entry.delayMs > 0) {
+          await new Promise((resolve) => setTimeout(resolve, entry.delayMs));
+        }
         if (!entry) {
           return { data: { user: null }, error: new Error("Invalid token") };
         }
@@ -818,6 +989,15 @@ void mock.module("@supabase/supabase-js", () => ({
 }));
 
 const { app } = await import("./index");
+const { clearMiddlewareCaches } = await import("./middleware");
+
+function createFakeJwt(payload: Record<string, unknown>): string {
+  const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString(
+    "base64url",
+  );
+  const body = Buffer.from(JSON.stringify(payload)).toString("base64url");
+  return `${header}.${body}.test-signature`;
+}
 
 describe("Backend API", () => {
   let server: Server;
@@ -858,10 +1038,16 @@ describe("Backend API", () => {
     delete process.env.ADMIN_SECRET;
     delete process.env.ALLOW_ADMIN_BOOTSTRAP;
     resetAdminState({ deleteFile: true });
+    clearMiddlewareCaches();
 
     const now = new Date();
     idCounter = 10;
     rawQueries = [];
+    supabaseGetUserCalls = 0;
+    userFindFirstCalls = 0;
+    userFindUniqueCalls = 0;
+    lastPositionInclude = undefined;
+    lastOrderHistoryInclude = undefined;
     dbState = {
       users: [
         {
@@ -1006,7 +1192,12 @@ describe("Backend API", () => {
 
     const allMarkets = await api("/markets");
     expect(allMarkets.status).toBe(200);
-    expect((allMarkets.json.markets as unknown[]).length).toBe(2);
+    const listedMarkets = allMarkets.json.markets as Array<{
+      id: string;
+      orderCount: number;
+    }>;
+    expect(listedMarkets.length).toBe(2);
+    expect(listedMarkets.map((m) => m.orderCount)).toEqual([0, 0]);
 
     const openOnly = await api("/markets?status=open");
     expect(openOnly.status).toBe(200);
@@ -1036,6 +1227,75 @@ describe("Backend API", () => {
     expect((await api("/conversions", { token: "Bearer token-alice" })).status).toBe(404);
     expect((await api("/admin/state", { token: "Bearer token-admin" })).status).toBe(404);
     expect((await api("/admin/credit", { method: "POST", token: "Bearer token-admin", body: { amount: 1000 } })).status).toBe(404);
+  });
+
+  it("includes accurate per-market orderCount on GET /markets", async () => {
+    const now = new Date();
+    dbState.orders.push(
+      {
+        id: "ord-count-1",
+        orderType: "Buy",
+        positionType: "Yes",
+        status: "Open",
+        qty: 5,
+        filledQty: 0,
+        price: 55,
+        userId: "user-alice",
+        marketId: "market-open",
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "ord-count-2",
+        orderType: "Split",
+        positionType: null,
+        status: "Filled",
+        qty: 3,
+        filledQty: 3,
+        price: 100,
+        userId: "user-bob",
+        marketId: "market-open",
+        createdAt: now,
+        updatedAt: now,
+      },
+      {
+        id: "ord-count-3",
+        orderType: "Sell",
+        positionType: "No",
+        status: "Filled",
+        qty: 2,
+        filledQty: 2,
+        price: 40,
+        userId: "user-bob",
+        marketId: "market-closed",
+        createdAt: now,
+        updatedAt: now,
+      },
+    );
+
+    const allMarkets = await api("/markets");
+    expect(allMarkets.status).toBe(200);
+    const byId = new Map(
+      (allMarkets.json.markets as Array<{ id: string; orderCount: number }>).map(
+        (m) => [m.id, m.orderCount],
+      ),
+    );
+    expect(byId.get("market-open")).toBe(2);
+    expect(byId.get("market-closed")).toBe(1);
+
+    const openOnly = await api("/markets?status=open");
+    expect(openOnly.status).toBe(200);
+    expect(
+      (openOnly.json.markets as Array<{ id: string; orderCount: number }>)[0]
+        ?.orderCount,
+    ).toBe(2);
+
+    const resolvedOnly = await api("/markets?status=resolved");
+    expect(resolvedOnly.status).toBe(200);
+    expect(
+      (resolvedOnly.json.markets as Array<{ id: string; orderCount: number }>)[0]
+        ?.orderCount,
+    ).toBe(1);
   });
 
   it("grants 100-token bonus once on first connect (new & existing users), never on disconnect/reconnect", async () => {
@@ -1146,7 +1406,67 @@ describe("Backend API", () => {
     expect(badJson.status).toBe(400);
   });
 
-  it("supports PATCH /me username setting, trimming, clearing, validation, auth checks, and GET /me persistence", async () => {
+  it("allows CORS preflight OPTIONS /me for PATCH with Authorization and Content-Type headers", async () => {
+    const preflight = await fetch(`${baseUrl}/me`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "http://localhost:5173",
+        "Access-Control-Request-Method": "PATCH",
+        "Access-Control-Request-Headers": "authorization,content-type",
+      },
+    });
+    expect(preflight.status).toBe(204);
+    expect(preflight.headers.get("access-control-allow-origin")).toBe(
+      "http://localhost:5173",
+    );
+    const allowedMethods = (
+      preflight.headers.get("access-control-allow-methods") ?? ""
+    )
+      .split(",")
+      .map((m) => m.trim().toUpperCase());
+    expect(allowedMethods).toContain("PATCH");
+
+    const allowedHeaders = (
+      preflight.headers.get("access-control-allow-headers") ?? ""
+    )
+      .split(",")
+      .map((h) => h.trim().toLowerCase());
+    expect(allowedHeaders).toContain("authorization");
+    expect(allowedHeaders).toContain("content-type");
+
+    const corsPatch = await fetch(`${baseUrl}/me`, {
+      method: "PATCH",
+      headers: {
+        Origin: "http://localhost:5173",
+        Authorization: "Bearer token-alice",
+        "Content-Type": "application/json",
+      },
+      body: JSON.stringify({ username: "cors_alice" }),
+    });
+    expect(corsPatch.status).toBe(200);
+    expect(corsPatch.headers.get("access-control-allow-origin")).toBe(
+      "http://localhost:5173",
+    );
+    expect(((await corsPatch.json()) as { username: string | null }).username).toBe(
+      "cors_alice",
+    );
+
+    const corsBadJson = await fetch(`${baseUrl}/me`, {
+      method: "PATCH",
+      headers: {
+        Origin: "http://localhost:5173",
+        Authorization: "Bearer token-alice",
+        "Content-Type": "application/json",
+      },
+      body: "{bad-json",
+    });
+    expect(corsBadJson.status).toBe(400);
+    expect(corsBadJson.headers.get("access-control-allow-origin")).toBe(
+      "http://localhost:5173",
+    );
+  });
+
+  it("supports PATCH /me username setting, trimming, unicode, clearing, validation, auth checks, and GET /me persistence", async () => {
     expect(
       (await api("/me", { method: "PATCH", body: { username: "alice" } })).status,
     ).toBe(401);
@@ -1159,6 +1479,16 @@ describe("Backend API", () => {
         })
       ).status,
     ).toBe(401);
+
+    // Reject missing JSON body cleanly as 400
+    expect(
+      (
+        await api("/me", {
+          method: "PATCH",
+          token: "Bearer token-alice",
+        })
+      ).status,
+    ).toBe(400);
 
     // Set and trim username
     const setRes = await api("/me", {
@@ -1177,7 +1507,7 @@ describe("Backend API", () => {
       bonusGranted: true,
     });
 
-    // GET /me and GET /balance reflect persisted username
+    // GET /me, GET /balance, and wallet reconnect (new Supabase session for same address) preserve username
     const getMe = await api("/me", { token: "Bearer token-alice" });
     expect(getMe.status).toBe(200);
     expect(getMe.json.username).toBe("alice_trader");
@@ -1185,6 +1515,23 @@ describe("Backend API", () => {
     const getBalance = await api("/balance", { token: "Bearer token-alice" });
     expect(getBalance.status).toBe(200);
     expect(getBalance.json.username).toBe("alice_trader");
+
+    authState.tokens["token-alice-reconnect"] = {
+      user: {
+        id: "user-alice-session-2",
+        user_metadata: {
+          custom_claims: {
+            address: "AliceWa11et1111111111111111111111111111111",
+          },
+        },
+      },
+      error: null,
+    };
+    const reconnectMe = await api("/me", {
+      token: "Bearer token-alice-reconnect",
+    });
+    expect(reconnectMe.status).toBe(200);
+    expect(reconnectMe.json.username).toBe("alice_trader");
 
     // Reject invalid payloads while preserving existing username
     const invalidBodies: unknown[] = [
@@ -1194,6 +1541,7 @@ describe("Backend API", () => {
       { username: true },
       { username: {} },
       { username: "a".repeat(33) },
+      { username: "é".repeat(33) },
       { username: "alice\nbob" },
       { username: "alice\r" },
       { username: "alice\t" },
@@ -1214,7 +1562,29 @@ describe("Backend API", () => {
     expect(stillSet.status).toBe(200);
     expect(stillSet.json.username).toBe("alice_trader");
 
-    // Exactly 32 trimmed characters is accepted
+    // Unicode and exactly 32 trimmed characters are accepted and persisted
+    const unicodeName = "alice_αβγ_🚀";
+    const unicodeRes = await api("/me", {
+      method: "PATCH",
+      token: "Bearer token-alice",
+      body: { username: `  ${unicodeName}  ` },
+    });
+    expect(unicodeRes.status).toBe(200);
+    expect(unicodeRes.json.username).toBe(unicodeName);
+    expect((await api("/me", { token: "Bearer token-alice" })).json.username).toBe(
+      unicodeName,
+    );
+
+    const unicodeMax = "é".repeat(32);
+    const unicodeMaxRes = await api("/me", {
+      method: "PATCH",
+      token: "Bearer token-alice",
+      body: { username: unicodeMax },
+    });
+    expect(unicodeMaxRes.status).toBe(200);
+    expect(unicodeMaxRes.json.username).toBe(unicodeMax);
+
+    // Exactly 32 trimmed ASCII characters is accepted
     const maxLen = "x".repeat(32);
     const maxRes = await api("/me", {
       method: "PATCH",
@@ -2481,5 +2851,501 @@ describe("Backend API", () => {
       bonusBalance: 10000,
       withdrawableBalance: 0,
     });
+  });
+
+  it("coalesces concurrent auth via inFlightAuth, caches valid JWTs, skips duplicate DB fetch on cold GET /me, and resets on clearMiddlewareCaches()", async () => {
+    const validJwt = createFakeJwt({
+      sub: "user-alice",
+      exp: Math.floor(Date.now() / 1000) + 120,
+    });
+    authState.tokens[validJwt] = {
+      user: {
+        id: "user-alice",
+        user_metadata: {
+          custom_claims: {
+            address: "AliceWa11et1111111111111111111111111111111",
+          },
+        },
+      },
+      error: null,
+      delayMs: 40,
+    };
+
+    // 1. Cold cache miss with 5 concurrent requests: shares ONE Supabase getUser + ONE syncDatabaseUser,
+    //    and GET /me + GET /balance reuse req.freshUserProfile with zero duplicate user.findUnique calls!
+    const [meRes1, balRes1, posRes1, histRes1, meRes2] = await Promise.all([
+      api("/me", { token: `Bearer ${validJwt}` }),
+      api("/balance", { token: `Bearer ${validJwt}` }),
+      api("/position", { token: `Bearer ${validJwt}` }),
+      api("/history", { token: `Bearer ${validJwt}` }),
+      api("/me", { token: `Bearer ${validJwt}` }),
+    ]);
+
+    expect(meRes1.status).toBe(200);
+    expect(balRes1.status).toBe(200);
+    expect(posRes1.status).toBe(200);
+    expect(histRes1.status).toBe(200);
+    expect(meRes2.status).toBe(200);
+    expect(meRes1.json.id).toBe("user-alice");
+    expect(balRes1.json).toEqual(meRes1.json);
+    expect(supabaseGetUserCalls).toBe(1);
+    expect(userFindFirstCalls).toBe(1);
+    expect(userFindUniqueCalls).toBe(0);
+
+    // 2. While cached, PATCH /me updates DB, then GET /me skips Supabase & findFirst
+    //    but queries prisma.user.findUnique once for up-to-date profile/balances.
+    const patchRes = await api("/me", {
+      method: "PATCH",
+      token: `Bearer ${validJwt}`,
+      body: { username: "cached_alice" },
+    });
+    expect(patchRes.status).toBe(200);
+    expect(supabaseGetUserCalls).toBe(1);
+    expect(userFindFirstCalls).toBe(1);
+
+    const cachedMe = await api("/me", { token: `Bearer ${validJwt}` });
+    expect(cachedMe.status).toBe(200);
+    expect(cachedMe.json.username).toBe("cached_alice");
+    expect(supabaseGetUserCalls).toBe(1);
+    expect(userFindFirstCalls).toBe(1);
+    expect(userFindUniqueCalls).toBe(1);
+
+    // 3. clearMiddlewareCaches() clears cached entry so next GET /me re-verifies and reuses freshUserProfile
+    clearMiddlewareCaches();
+    const afterClearMe = await api("/me", { token: `Bearer ${validJwt}` });
+    expect(afterClearMe.status).toBe(200);
+    expect(afterClearMe.json.username).toBe("cached_alice");
+    expect(supabaseGetUserCalls).toBe(2);
+    expect(userFindFirstCalls).toBe(2);
+    expect(userFindUniqueCalls).toBe(1);
+  });
+
+  it("never caches failed auth, opaque tokens missing exp, or expired/near-expiry JWTs while still coalescing concurrent calls", async () => {
+    // 1. Opaque token missing exp: concurrent calls coalesce, sequential calls do NOT cache
+    authState.tokens["opaque-delayed"] = {
+      user: {
+        id: "user-alice",
+        user_metadata: {
+          custom_claims: {
+            address: "AliceWa11et1111111111111111111111111111111",
+          },
+        },
+      },
+      error: null,
+      delayMs: 40,
+    };
+
+    const [c1, c2] = await Promise.all([
+      api("/me", { token: "Bearer opaque-delayed" }),
+      api("/balance", { token: "Bearer opaque-delayed" }),
+    ]);
+    expect(c1.status).toBe(200);
+    expect(c2.status).toBe(200);
+    expect(supabaseGetUserCalls).toBe(1);
+    expect(userFindFirstCalls).toBe(1);
+    expect(userFindUniqueCalls).toBe(0);
+
+    const seq = await api("/me", { token: "Bearer opaque-delayed" });
+    expect(seq.status).toBe(200);
+    expect(supabaseGetUserCalls).toBe(2);
+    expect(userFindFirstCalls).toBe(2);
+
+    // 2. JWT missing exp claim -> never cached
+    const jwtNoExp = createFakeJwt({ sub: "user-alice" });
+    authState.tokens[jwtNoExp] = authState.tokens["opaque-delayed"]!;
+    expect((await api("/me", { token: `Bearer ${jwtNoExp}` })).status).toBe(200);
+    expect((await api("/me", { token: `Bearer ${jwtNoExp}` })).status).toBe(200);
+    expect(supabaseGetUserCalls).toBe(4);
+
+    // 3. Expired JWT and JWT inside 1000ms expiry safety buffer -> never cached
+    const expiredJwt = createFakeJwt({
+      sub: "user-alice",
+      exp: Math.floor(Date.now() / 1000) - 5,
+    });
+    authState.tokens[expiredJwt] = authState.tokens["opaque-delayed"]!;
+    expect((await api("/me", { token: `Bearer ${expiredJwt}` })).status).toBe(
+      200,
+    );
+    expect((await api("/me", { token: `Bearer ${expiredJwt}` })).status).toBe(
+      200,
+    );
+    expect(supabaseGetUserCalls).toBe(6);
+
+    const nearExpiryJwt = createFakeJwt({
+      sub: "user-alice",
+      exp: Math.floor(Date.now() / 1000) + 1,
+    });
+    authState.tokens[nearExpiryJwt] = authState.tokens["opaque-delayed"]!;
+    expect((await api("/me", { token: `Bearer ${nearExpiryJwt}` })).status).toBe(
+      200,
+    );
+    expect((await api("/me", { token: `Bearer ${nearExpiryJwt}` })).status).toBe(
+      200,
+    );
+    expect(supabaseGetUserCalls).toBe(8);
+
+    // 4. Failed auth (401 and 403, even concurrent) is never cached and does not poison subsequent valid retry
+    authState.tokens["unknown-jwt-concurrent"] = {
+      user: null,
+      error: new Error("Invalid token"),
+      delayMs: 40,
+    };
+    const [f1, f2] = await Promise.all([
+      api("/me", { token: "Bearer unknown-jwt-concurrent" }),
+      api("/me", { token: "Bearer unknown-jwt-concurrent" }),
+    ]);
+    expect(f1.status).toBe(401);
+    expect(f2.status).toBe(401);
+    expect(supabaseGetUserCalls).toBe(9);
+
+    authState.tokens["unknown-jwt-concurrent"] = {
+      user: {
+        id: "user-bob",
+        identities: [
+          {
+            identity_data: {
+              address: "BobWa11et111111111111111111111111111111111",
+            },
+          },
+        ],
+      },
+      error: null,
+    };
+    const retryOk = await api("/me", { token: "Bearer unknown-jwt-concurrent" });
+    expect(retryOk.status).toBe(200);
+    expect(retryOk.json.id).toBe("user-bob");
+    expect(supabaseGetUserCalls).toBe(10);
+
+    const noWalletJwt = createFakeJwt({
+      sub: "user-nowallet",
+      exp: Math.floor(Date.now() / 1000) + 120,
+    });
+    authState.tokens[noWalletJwt] = {
+      user: { id: "user-nowallet", user_metadata: {} },
+      error: null,
+    };
+    expect((await api("/me", { token: `Bearer ${noWalletJwt}` })).status).toBe(
+      403,
+    );
+    expect((await api("/me", { token: `Bearer ${noWalletJwt}` })).status).toBe(
+      403,
+    );
+    expect(supabaseGetUserCalls).toBe(12);
+  });
+
+  it("supports comma-separated status filters in GET/POST /history and selects lean Market fields in GET /position and GET /history", async () => {
+    const now = new Date();
+    // Seed market with non-empty orderbooks to ensure they are NOT returned in lean market selects
+    dbState.markets[0]!.yesOrderbook = {
+      bids: [
+        {
+          id: "b1",
+          userId: "user-bob",
+          price: 45,
+          qty: 10,
+          originalQty: 10,
+          createdAt: now.toISOString(),
+        },
+      ],
+      asks: [],
+    };
+    dbState.positions.push({
+      id: "pos-lean-1",
+      userId: "user-alice",
+      marketId: "market-open",
+      type: "Yes",
+      qty: 12,
+      bonusCost: 0,
+    });
+    dbState.orders.push(
+      {
+        id: "ord-open",
+        orderType: "Buy",
+        positionType: "Yes",
+        status: "Open",
+        qty: 10,
+        filledQty: 0,
+        price: 50,
+        userId: "user-alice",
+        marketId: "market-open",
+        createdAt: new Date(now.getTime() + 1),
+        updatedAt: now,
+      },
+      {
+        id: "ord-partial",
+        orderType: "Buy",
+        positionType: "Yes",
+        status: "Partial",
+        qty: 10,
+        filledQty: 4,
+        price: 55,
+        userId: "user-alice",
+        marketId: "market-open",
+        createdAt: new Date(now.getTime() + 2),
+        updatedAt: now,
+      },
+      {
+        id: "ord-filled",
+        orderType: "Split",
+        positionType: null,
+        status: "Filled",
+        qty: 5,
+        filledQty: 5,
+        price: 100,
+        userId: "user-alice",
+        marketId: "market-open",
+        createdAt: new Date(now.getTime() + 3),
+        updatedAt: now,
+      },
+      {
+        id: "ord-cancelled",
+        orderType: "Sell",
+        positionType: "Yes",
+        status: "Cancelled",
+        qty: 3,
+        filledQty: 0,
+        price: 70,
+        userId: "user-alice",
+        marketId: "market-open",
+        createdAt: new Date(now.getTime() + 4),
+        updatedAt: now,
+      },
+    );
+
+    const expectedLeanMarketSelect = {
+      id: true,
+      title: true,
+      description: true,
+      resolutionDescription: true,
+      totalQty: true,
+      resolution: true,
+      creatorId: true,
+      createdAt: true,
+      updatedAt: true,
+    };
+
+    // GET /position selects lean market fields without orderbooks
+    const posRes = await api("/position", { token: "Bearer token-alice" });
+    expect(posRes.status).toBe(200);
+    expect(lastPositionInclude).toEqual({
+      market: { select: expectedLeanMarketSelect },
+    });
+    const posMarket = (
+      posRes.json.positions as Array<{ market?: Record<string, unknown> }>
+    )[0]?.market;
+    expect(posMarket).toBeDefined();
+    expect(posMarket).toMatchObject({
+      id: "market-open",
+      title: "BTC > $100k?",
+      description: "Bitcoin price check",
+      resolutionDescription: "Coinbase spot",
+      totalQty: 0,
+      resolution: null,
+      creatorId: "user-alice",
+    });
+    expect("yesOrderbook" in posMarket!).toBe(false);
+    expect("noOrderbook" in posMarket!).toBe(false);
+
+    // GET /history?status=Open,Partial returns both Open and Partial orders + lean market
+    const multiGet = await api("/history?status=Open,Partial", {
+      token: "Bearer token-alice",
+    });
+    expect(multiGet.status).toBe(200);
+    expect(lastOrderHistoryInclude).toEqual({
+      market: { select: expectedLeanMarketSelect },
+    });
+    expect(
+      (multiGet.json.orders as Array<{ id: string }>).map((o) => o.id),
+    ).toEqual(["ord-partial", "ord-open"]);
+    const orderMarket = (
+      multiGet.json.orders as Array<{ market?: Record<string, unknown> }>
+    )[0]?.market;
+    expect(orderMarket).toBeDefined();
+    expect(orderMarket).toMatchObject({
+      id: "market-open",
+      title: "BTC > $100k?",
+    });
+    expect("yesOrderbook" in orderMarket!).toBe(false);
+    expect("noOrderbook" in orderMarket!).toBe(false);
+
+    // Trimmed spaces and POST /history multi-status compatibility
+    const spacedGet = await api(
+      `/history?status=${encodeURIComponent("Open, Partial")}`,
+      { token: "Bearer token-alice" },
+    );
+    expect(spacedGet.status).toBe(200);
+    expect(
+      (spacedGet.json.orders as Array<{ id: string }>).map((o) => o.id),
+    ).toEqual(["ord-partial", "ord-open"]);
+
+    const multiPost = await api("/history", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { status: "Filled,Cancelled" },
+    });
+    expect(multiPost.status).toBe(200);
+    expect(
+      (multiPost.json.orders as Array<{ id: string }>).map((o) => o.id),
+    ).toEqual(["ord-cancelled", "ord-filled"]);
+
+    // Single status filter remains 100% compatible
+    const singleGet = await api("/history?status=Filled", {
+      token: "Bearer token-alice",
+    });
+    expect(singleGet.status).toBe(200);
+    expect(
+      (singleGet.json.orders as Array<{ id: string }>).map((o) => o.id),
+    ).toEqual(["ord-filled"]);
+
+    // Invalid status values rejected with 400
+    for (const badStatus of [
+      "pending",
+      "Open,Invalid",
+      "Open,",
+      ",Open",
+      "   ",
+    ]) {
+      const badRes = await api(
+        `/history?status=${encodeURIComponent(badStatus)}`,
+        { token: "Bearer token-alice" },
+      );
+      expect(badRes.status).toBe(400);
+    }
+  });
+
+  it("supports withdrawal confirmation, refund when unconfirmed, concurrency idempotency, and stale pending auto-refund", async () => {
+    await api("/wallet/add", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { amount: 4000, asset: "USDT" },
+    });
+
+    // 1. Initiate withdrawal -> creates Pending transfer and debits balance immediately
+    const send1 = await api("/wallet/send", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { amount: 1500, asset: "USDT" },
+    });
+    expect(send1.status).toBe(200);
+    const pendingTransfer = send1.json.transfer as MockWalletTransfer;
+    expect(pendingTransfer.status).toBe("Pending");
+    expect(send1.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 12500,
+      bonusBalance: 10000,
+      withdrawableBalance: 2500,
+    });
+
+    // 2. Unconfirmed wallet transaction triggers refund -> credits exact amount back to withdrawable balance (never bonus)
+    const [refund1, refund2] = await Promise.all([
+      api("/wallet/send/refund", {
+        method: "POST",
+        token: "Bearer token-alice",
+        body: {
+          transferId: pendingTransfer.id,
+          reason: "User rejected wallet confirmation",
+        },
+      }),
+      api("/wallet/send/refund", {
+        method: "POST",
+        token: "Bearer token-alice",
+        body: {
+          transferId: pendingTransfer.id,
+          reason: "Duplicate refund attempt",
+        },
+      }),
+    ]);
+    expect(refund1.status).toBe(200);
+    expect(refund2.status).toBe(200);
+    expect(
+      [refund1.json.refunded, refund2.json.refunded].filter(Boolean),
+    ).toHaveLength(1);
+    expect(refund1.json.updatedUser).toMatchObject({
+      tradeTokenBalance: 14000,
+      bonusBalance: 10000,
+      withdrawableBalance: 4000,
+    });
+    expect((refund1.json.transfer as MockWalletTransfer).status).toBe(
+      "Refunded",
+    );
+
+    // Cannot confirm an already-refunded withdrawal
+    const confirmAfterRefund = await api("/wallet/send/confirm", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { transferId: pendingTransfer.id },
+    });
+    expect(confirmAfterRefund.status).toBe(409);
+
+    // 3. Confirmed withdrawal keeps debit and blocks subsequent refund
+    const send2 = await api("/wallet/send", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { amount: 2000, asset: "USDT" },
+    });
+    expect(send2.status).toBe(200);
+    const confirmedId = (send2.json.transfer as MockWalletTransfer).id;
+
+    const confirmOk = await api("/wallet/send/confirm", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { transferId: confirmedId, signature: "5igConfirm123" },
+    });
+    expect(confirmOk.status).toBe(200);
+    expect((confirmOk.json.transfer as MockWalletTransfer).status).toBe(
+      "Confirmed",
+    );
+
+    const refundConfirmed = await api("/wallet/send/refund", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { transferId: confirmedId },
+    });
+    expect(refundConfirmed.status).toBe(409);
+
+    // Cross-user and DepositFromWallet refund attempts rejected with 404
+    const depositId = dbState.walletTransfers.find(
+      (t) => t.userId === "user-alice" && t.direction === "DepositFromWallet",
+    )!.id;
+    expect(
+      (
+        await api("/wallet/send/refund", {
+          method: "POST",
+          token: "Bearer token-alice",
+          body: { transferId: depositId },
+        })
+      ).status,
+    ).toBe(404);
+    expect(
+      (
+        await api("/wallet/send/refund", {
+          method: "POST",
+          token: "Bearer token-bob",
+          body: { transferId: pendingTransfer.id },
+        })
+      ).status,
+    ).toBe(404);
+
+    // 4. Stale pending withdrawal older than timeout auto-refunds when listing transfers
+    const send3 = await api("/wallet/send", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { amount: 1200, asset: "USDT" },
+    });
+    expect(send3.status).toBe(200);
+    const staleTransfer = dbState.walletTransfers.find(
+      (t) => t.id === (send3.json.transfer as MockWalletTransfer).id,
+    )!;
+    staleTransfer.createdAt = new Date(Date.now() - 5 * 60 * 1000);
+
+    const transfersAfterExpiry = await api("/wallet/transfers", {
+      token: "Bearer token-alice",
+    });
+    expect(transfersAfterExpiry.status).toBe(200);
+    const reloadedStale = (
+      transfersAfterExpiry.json.transfers as MockWalletTransfer[]
+    ).find((t) => t.id === staleTransfer.id);
+    expect(reloadedStale?.status).toBe("Refunded");
+    expect(dbState.users[0]?.tradeTokenBalance).toBe(12000);
+    expect(dbState.users[0]?.bonusBalance).toBe(10000);
   });
 });

@@ -28,6 +28,7 @@ export interface MarketRow {
   creatorId: string | null;
   createdAt: Date;
   updatedAt: Date;
+  _count?: { orders?: number };
 }
 
 /** Formats a market row with summarized public orderbooks. */
@@ -44,6 +45,7 @@ export function formatMarketSummary(market: MarketRow) {
     creatorId: market.creatorId,
     createdAt: market.createdAt,
     updatedAt: market.updatedAt,
+    orderCount: market._count?.orders ?? 0,
   };
 }
 

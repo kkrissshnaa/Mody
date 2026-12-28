@@ -13,8 +13,11 @@ import {
   formatPriceCents,
   formatShares,
   formatTokens,
+  getMarketActivityScore,
   parseUsdToCents,
+  sortMarkets,
 } from "./format";
+import type { Market } from "../types/market";
 
 describe("formatCents", () => {
   it("formats positive, zero, and negative cent values into USD", () => {
@@ -154,5 +157,191 @@ describe("USD cents parsing and input formatting", () => {
     assert.equal(formatCentsInput(0), "0.00");
     assert.equal(formatCentsInput(-10), "");
     assert.equal(formatCentsInput(null), "");
+  });
+});
+
+function makeTestMarket(overrides: Partial<Market> = {}): Market {
+  return {
+    id: "mkt-default",
+    title: "Test Market",
+    description: "Description",
+    resolutionDescription: "Resolution criteria",
+    yesOrderbook: {
+      bids: [],
+      asks: [],
+      bestBid: null,
+      bestAsk: null,
+    },
+    noOrderbook: {
+      bids: [],
+      asks: [],
+      bestBid: null,
+      bestAsk: null,
+    },
+    totalQty: 0,
+    resolution: null,
+    creatorId: null,
+    createdAt: "2026-12-01T00:00:00.000Z",
+    updatedAt: "2026-12-01T00:00:00.000Z",
+    ...overrides,
+  };
+}
+
+describe("getMarketActivityScore and sortMarkets", () => {
+  it("computes market activity score from orders, book depth, minted pairs, and two-sided quotes", () => {
+    const empty = makeTestMarket();
+    assert.equal(getMarketActivityScore(empty), 0);
+
+    const active = makeTestMarket({
+      orderCount: 4, // 4 * 10 = 40
+      totalQty: 10, // 10 * 2 = 20
+      yesOrderbook: {
+        bids: [{ price: 48, qty: 15, orderCount: 2 }],
+        asks: [{ price: 54, qty: 5, orderCount: 1 }],
+        bestBid: 48,
+        bestAsk: 54,
+      }, // two-sided yes quote => +3
+      noOrderbook: {
+        bids: [{ price: 46, qty: 8, orderCount: 1 }],
+        asks: [],
+        bestBid: 46,
+        bestAsk: null,
+      },
+    });
+    // activeOrderbookOrders = 2 + 1 + 1 = 4 => 4 * 5 = 20
+    // restingDepthQty = 15 + 5 + 8 = 28
+    // total = 40 + 20 + 20 + 28 + 3 = 111
+    assert.equal(getMarketActivityScore(active), 111);
+
+    const oneSided = makeTestMarket({
+      orderCount: 1, // 10
+      totalQty: 5, // 10
+      noOrderbook: {
+        bids: [],
+        asks: [{ price: 60, qty: 12, orderCount: 2 }],
+        bestBid: null,
+        bestAsk: 60,
+      },
+    });
+    // 1*10 + 2*5 + 5*2 + 12 + 0 = 42
+    assert.equal(getMarketActivityScore(oneSided), 42);
+  });
+
+  it("sorts open markets ahead of resolved markets by hotness and tie-breaks deterministically", () => {
+    const resolvedHighActivity = makeTestMarket({
+      id: "resolved-hot",
+      resolution: "Yes",
+      orderCount: 50,
+      totalQty: 500,
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    });
+    const openLow = makeTestMarket({
+      id: "open-low",
+      orderCount: 1,
+      totalQty: 2,
+      createdAt: "2026-12-15T00:00:00.000Z",
+      updatedAt: "2026-12-15T00:00:00.000Z",
+    });
+    const openHigh = makeTestMarket({
+      id: "open-high",
+      orderCount: 6,
+      totalQty: 20,
+      yesOrderbook: {
+        bids: [{ price: 45, qty: 10, orderCount: 1 }],
+        asks: [{ price: 55, qty: 10, orderCount: 1 }],
+        bestBid: 45,
+        bestAsk: 55,
+      },
+      createdAt: "2026-12-02T00:00:00.000Z",
+      updatedAt: "2026-12-05T00:00:00.000Z",
+    });
+    const openTieOlderUpdate = makeTestMarket({
+      id: "open-tie-a",
+      orderCount: 2,
+      createdAt: "2026-12-12T00:00:00.000Z",
+      updatedAt: "2026-12-12T00:00:00.000Z",
+    });
+    const openTieNewerUpdate = makeTestMarket({
+      id: "open-tie-z",
+      orderCount: 2,
+      createdAt: "2026-12-11T00:00:00.000Z",
+      updatedAt: "2026-12-16T00:00:00.000Z",
+    });
+    const openTieSameTimesB = makeTestMarket({
+      id: "open-tie-same-b",
+      orderCount: 2,
+      createdAt: "2026-12-12T00:00:00.000Z",
+      updatedAt: "2026-12-12T00:00:00.000Z",
+    });
+
+    const input = [
+      resolvedHighActivity,
+      openLow,
+      openTieSameTimesB,
+      openTieOlderUpdate,
+      openTieNewerUpdate,
+      openHigh,
+    ];
+    const snapshot = [...input];
+
+    const sorted = sortMarkets(input, "hot");
+    assert.deepEqual(input, snapshot);
+    assert.deepEqual(
+      sorted.map((m) => m.id),
+      [
+        "open-high",
+        "open-tie-z",
+        "open-tie-a",
+        "open-tie-same-b",
+        "open-low",
+        "resolved-hot",
+      ],
+    );
+  });
+
+  it("sorts strictly by createdAt descending in newest mode with deterministic tie-breakers", () => {
+    const oldest = makeTestMarket({
+      id: "m-oldest",
+      orderCount: 99,
+      createdAt: "2026-12-01T00:00:00.000Z",
+      updatedAt: "2026-12-25T00:00:00.000Z",
+    });
+    const newestResolved = makeTestMarket({
+      id: "m-newest-resolved",
+      resolution: "No",
+      orderCount: 0,
+      createdAt: "2026-12-20T00:00:00.000Z",
+      updatedAt: "2026-12-20T00:00:00.000Z",
+    });
+    const midNewerUpdate = makeTestMarket({
+      id: "m-mid-z",
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-18T00:00:00.000Z",
+    });
+    const midSameDatesA = makeTestMarket({
+      id: "m-mid-a",
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-12T00:00:00.000Z",
+    });
+    const midSameDatesB = makeTestMarket({
+      id: "m-mid-b",
+      createdAt: "2026-12-10T00:00:00.000Z",
+      updatedAt: "2026-12-12T00:00:00.000Z",
+    });
+
+    const input = [
+      oldest,
+      midSameDatesB,
+      midSameDatesA,
+      newestResolved,
+      midNewerUpdate,
+    ];
+    const sorted = sortMarkets(input, "newest");
+
+    assert.deepEqual(
+      sorted.map((m) => m.id),
+      ["m-newest-resolved", "m-mid-z", "m-mid-a", "m-mid-b", "m-oldest"],
+    );
   });
 });
