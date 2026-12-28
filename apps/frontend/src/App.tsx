@@ -1,9 +1,13 @@
-import { useCallback, useEffect, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { Header, type AppView } from "./components/Header";
 import { MarketList } from "./components/MarketList";
 import { Orderbook } from "./components/Orderbook";
 import { UserWindow } from "./components/PortfolioPanel";
 import { TradePanel, type TradeTab } from "./components/TradePanel";
+import {
+  WalletSelectorModal,
+  type WalletSelectionPurpose,
+} from "./components/WalletSelectorModal";
 import {
   type WalletActionResult,
   type WalletTransferTab,
@@ -14,6 +18,7 @@ import {
   addWalletUsdt,
   buyOrder,
   cancelOrder,
+  confirmWalletSend,
   getApiErrorMessage,
   getHealth,
   getHistory,
@@ -23,6 +28,7 @@ import {
   getPositions,
   mergeShares,
   redeemShares,
+  refundWalletSend,
   sellOrder,
   sendWalletUsdt,
   splitShares,
@@ -34,6 +40,14 @@ import {
   formatShares,
   formatTokens,
 } from "./lib/format";
+import {
+  confirmWithdrawalWithWallet,
+  type DetectedSolanaWallet,
+  discoverSolanaWallets,
+  findMatchingWallet,
+  subscribeWalletStandardWallets,
+  WalletConfirmationError,
+} from "./lib/wallets";
 import type {
   BookSide,
   BuyOrderPayload,
@@ -50,33 +64,50 @@ import type {
   WalletSendPayload,
 } from "./types/market";
 
-interface SolanaPublicKeyLike {
-  toBase58: () => string;
-}
-
-interface SolanaWalletLike {
-  signIn?: (...inputs: unknown[]) => Promise<unknown>;
-  signMessage?: (message: Uint8Array, encoding?: string) => Promise<unknown>;
-  connect?: () => Promise<unknown>;
-  publicKey?: SolanaPublicKeyLike | null;
-}
-
-interface WindowWithSolana extends Window {
-  solana?: SolanaWalletLike;
-  phantom?: { solana?: SolanaWalletLike };
-  solflare?: SolanaWalletLike;
-  braveSolana?: SolanaWalletLike;
-}
-
 interface FeedbackBanner {
   kind: "success" | "error" | "info";
   text: string;
+}
+
+interface WalletPickerState {
+  open: boolean;
+  purpose: WalletSelectionPurpose;
+  wallets: DetectedSolanaWallet[];
+}
+
+const SELECTED_WALLET_STORAGE_KEY = "mody_selected_solana_wallet";
+
+function readStoredWalletId(): string | null {
+  try {
+    const raw = window.sessionStorage.getItem(SELECTED_WALLET_STORAGE_KEY);
+    return raw && raw.trim() ? raw.trim() : null;
+  } catch {
+    return null;
+  }
+}
+
+function writeStoredWalletId(walletId: string | null): void {
+  try {
+    if (walletId) {
+      window.sessionStorage.setItem(SELECTED_WALLET_STORAGE_KEY, walletId);
+    } else {
+      window.sessionStorage.removeItem(SELECTED_WALLET_STORAGE_KEY);
+    }
+  } catch {
+    // Ignore sessionStorage restrictions
+  }
 }
 
 interface UserWalletPrefill {
   initialTab: WalletTransferTab;
   suggestedAmountCents: number | null;
   instanceKey: number;
+}
+
+interface AccountBundle {
+  profile: UserProfile | null;
+  positions: Position[] | null;
+  error: unknown;
 }
 
 function getFallbackWalletAddress(claims: unknown): string | null {
@@ -98,22 +129,6 @@ function getFallbackWalletAddress(claims: unknown): string | null {
   return null;
 }
 
-function mergeOpenAndPartialOrders(
-  openOrders: OrderHistoryItem[],
-  partialOrders: OrderHistoryItem[],
-): OrderHistoryItem[] {
-  const byId = new Map<string, OrderHistoryItem>();
-  for (const order of openOrders) {
-    byId.set(order.id, order);
-  }
-  for (const order of partialOrders) {
-    byId.set(order.id, order);
-  }
-  return Array.from(byId.values()).sort(
-    (a, b) => new Date(b.createdAt).getTime() - new Date(a.createdAt).getTime(),
-  );
-}
-
 function App() {
   const supabase = useSupabase();
   const { claims, loading: authLoading } = useUser();
@@ -127,6 +142,28 @@ function App() {
 
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
+  const [selectedWalletId, setSelectedWalletId] = useState<string | null>(() =>
+    typeof window !== "undefined" ? readStoredWalletId() : null,
+  );
+  const [walletPicker, setWalletPicker] = useState<WalletPickerState>({
+    open: false,
+    purpose: "connect",
+    wallets: [],
+  });
+  const walletChoiceResolverRef = useRef<
+    ((wallet: DetectedSolanaWallet | null) => void) | null
+  >(null);
+
+  useEffect(() => {
+    return subscribeWalletStandardWallets();
+  }, []);
+
+  useEffect(() => {
+    return () => {
+      walletChoiceResolverRef.current?.(null);
+      walletChoiceResolverRef.current = null;
+    };
+  }, []);
 
   const [markets, setMarkets] = useState<Market[]>([]);
   const [marketsLoading, setMarketsLoading] = useState(true);
@@ -174,20 +211,36 @@ function App() {
     return data.session?.access_token ?? null;
   }, [supabase]);
 
-  const fetchAccountBundle = useCallback(async () => {
+  const fetchAccountBundle = useCallback(async (): Promise<AccountBundle | null> => {
     const token = await getAccessToken();
     if (!token) {
       return null;
     }
-    const [meRes, positionsRes] = await Promise.all([
+    const [meResult, positionsResult] = await Promise.allSettled([
       getMe(token),
       getPositions(token),
     ]);
     return {
-      profile: meRes,
-      positions: positionsRes,
+      profile: meResult.status === "fulfilled" ? meResult.value : null,
+      positions:
+        positionsResult.status === "fulfilled" ? positionsResult.value : null,
+      error:
+        meResult.status === "rejected"
+          ? meResult.reason
+          : positionsResult.status === "rejected"
+            ? positionsResult.reason
+            : null,
     };
   }, [getAccessToken]);
+
+  const applyAccountBundle = useCallback((bundle: AccountBundle) => {
+    if (bundle.profile) {
+      setProfile(bundle.profile);
+    }
+    if (bundle.positions) {
+      setPositions(bundle.positions);
+    }
+  }, []);
 
   const fetchMarketOpenOrders = useCallback(
     async (marketId: string): Promise<OrderHistoryItem[]> => {
@@ -198,11 +251,12 @@ function App() {
       if (!token) {
         return [];
       }
-      const [openRes, partialRes] = await Promise.all([
-        getHistory(token, { marketId, status: "Open", limit: 100 }),
-        getHistory(token, { marketId, status: "Partial", limit: 100 }),
-      ]);
-      return mergeOpenAndPartialOrders(openRes.orders, partialRes.orders);
+      const response = await getHistory(token, {
+        marketId,
+        status: "Open,Partial",
+        limit: 100,
+      });
+      return response.orders;
     },
     [getAccessToken],
   );
@@ -238,8 +292,10 @@ function App() {
         tasks.push(
           fetchAccountBundle().then((bundle) => {
             if (!bundle) return;
-            setProfile(bundle.profile);
-            setPositions(bundle.positions);
+            applyAccountBundle(bundle);
+            if (bundle.error) {
+              throw bundle.error;
+            }
           }),
         );
         if (targetMarketId) {
@@ -254,6 +310,7 @@ function App() {
       await Promise.all(tasks);
     },
     [
+      applyAccountBundle,
       claims,
       fetchAccountBundle,
       fetchMarketOpenOrders,
@@ -317,12 +374,26 @@ function App() {
 
     fetchAccountBundle()
       .then((bundle) => {
-        if (!active || !bundle) {
+        if (!active) {
           return;
         }
-        setProfile(bundle.profile);
-        setPositions(bundle.positions);
+        if (!bundle) {
+          setFeedback({
+            kind: "error",
+            text: "Session token unavailable. Please reconnect your wallet.",
+          });
+          return;
+        }
+        applyAccountBundle(bundle);
+        if (bundle.error) {
+          setFeedback({
+            kind: "error",
+            text: getApiErrorMessage(bundle.error),
+          });
+          return;
+        }
         setApiOnline(true);
+        setFeedback((prev) => (prev?.kind === "error" ? null : prev));
       })
       .catch((err) => {
         if (active) {
@@ -333,7 +404,7 @@ function App() {
     return () => {
       active = false;
     };
-  }, [claims, fetchAccountBundle]);
+  }, [applyAccountBundle, claims, fetchAccountBundle]);
 
   useEffect(() => {
     if (!selectedMarketId) {
@@ -410,33 +481,18 @@ function App() {
     setActiveView("markets");
   };
 
-  const handleConnect = async () => {
-    setFeedback(null);
-
-    const win = window as WindowWithSolana;
-    const detectedWallet =
-      win.solana ?? win.phantom?.solana ?? win.solflare ?? win.braveSolana;
-
-    if (
-      !detectedWallet ||
-      (typeof detectedWallet.signIn !== "function" &&
-        typeof detectedWallet.signMessage !== "function")
-    ) {
-      setFeedback({
-        kind: "error",
-        text: "No Solana wallet extension found. Install Phantom, Solflare, or another Solana wallet browser extension and refresh to connect.",
-      });
-      return;
-    }
-
+  const connectWithDetectedWallet = async (
+    selectedWallet: DetectedSolanaWallet,
+  ) => {
+    const provider = selectedWallet.provider;
     setConnecting(true);
     try {
       if (
-        typeof detectedWallet.signIn !== "function" &&
-        !detectedWallet.publicKey?.toBase58 &&
-        typeof detectedWallet.connect === "function"
+        typeof provider.signIn !== "function" &&
+        !provider.publicKey?.toBase58 &&
+        typeof provider.connect === "function"
       ) {
-        await detectedWallet.connect();
+        await provider.connect();
       }
 
       type Web3SolanaWallet = NonNullable<
@@ -449,22 +505,20 @@ function App() {
         >["wallet"]
       >;
 
-      const credentials =
-        win.solana === detectedWallet
-          ? {
-              chain: "solana" as const,
-              statement: "Sign in to mody",
-            }
-          : {
-              chain: "solana" as const,
-              statement: "Sign in to mody",
-              wallet: detectedWallet as unknown as Web3SolanaWallet,
-            };
+      const credentials = {
+        chain: "solana" as const,
+        statement: "Sign in to mody",
+        wallet: provider as unknown as Web3SolanaWallet,
+      };
 
       const { error } = await supabase.auth.signInWithWeb3(credentials);
       if (error) {
         setFeedback({ kind: "error", text: error.message });
+        return;
       }
+
+      setSelectedWalletId(selectedWallet.id);
+      writeStoredWalletId(selectedWallet.id);
     } catch (err) {
       const msg = getApiErrorMessage(err);
       const isMissingWallet =
@@ -473,12 +527,78 @@ function App() {
       setFeedback({
         kind: "error",
         text: isMissingWallet
-          ? "No Solana wallet extension found. Install Phantom, Solflare, or another Solana wallet browser extension and refresh to connect."
+          ? "No Solana wallet extension found. Install Phantom, Solflare, Backpack, or another Solana wallet browser extension and refresh to connect."
           : msg,
       });
     } finally {
       setConnecting(false);
     }
+  };
+
+  const askUserForWallet = (
+    purpose: WalletSelectionPurpose,
+    wallets: DetectedSolanaWallet[],
+  ): Promise<DetectedSolanaWallet | null> => {
+    if (walletChoiceResolverRef.current) {
+      walletChoiceResolverRef.current(null);
+      walletChoiceResolverRef.current = null;
+    }
+
+    return new Promise((resolve) => {
+      walletChoiceResolverRef.current = resolve;
+      setWalletPicker({
+        open: true,
+        purpose,
+        wallets,
+      });
+    });
+  };
+
+  const handleWalletPickerSelect = (wallet: DetectedSolanaWallet) => {
+    const resolver = walletChoiceResolverRef.current;
+    walletChoiceResolverRef.current = null;
+    setWalletPicker((prev) => ({ ...prev, open: false }));
+
+    if (resolver) {
+      resolver(wallet);
+      return;
+    }
+
+    void connectWithDetectedWallet(wallet);
+  };
+
+  const handleWalletPickerClose = () => {
+    const resolver = walletChoiceResolverRef.current;
+    walletChoiceResolverRef.current = null;
+    setWalletPicker((prev) => ({ ...prev, open: false }));
+    if (resolver) {
+      resolver(null);
+    }
+  };
+
+  const handleConnect = async () => {
+    setFeedback(null);
+
+    const detectedWallets = discoverSolanaWallets();
+
+    if (detectedWallets.length === 0) {
+      setFeedback({
+        kind: "error",
+        text: "No Solana wallet extension found. Install Phantom, Solflare, Backpack, or another Solana wallet browser extension and refresh to connect.",
+      });
+      return;
+    }
+
+    if (detectedWallets.length === 1) {
+      await connectWithDetectedWallet(detectedWallets[0]!);
+      return;
+    }
+
+    const chosen = await askUserForWallet("connect", detectedWallets);
+    if (!chosen) {
+      return;
+    }
+    await connectWithDetectedWallet(chosen);
   };
 
   const handleDisconnect = async () => {
@@ -490,6 +610,8 @@ function App() {
         setFeedback({ kind: "error", text: error.message });
         return;
       }
+      setSelectedWalletId(null);
+      writeStoredWalletId(null);
       setProfile(null);
       setPositions([]);
       setSelectedMarketOrders([]);
@@ -581,17 +703,102 @@ function App() {
       return { ok: false, error: msg };
     }
 
+    const expectedAddress =
+      effectiveProfile?.address ?? getFallbackWalletAddress(claims);
+    const detectedWallets = discoverSolanaWallets();
+    let targetWallet = findMatchingWallet(
+      detectedWallets,
+      selectedWalletId,
+      expectedAddress,
+    );
+
+    if (!targetWallet && detectedWallets.length > 1) {
+      targetWallet = await askUserForWallet("withdraw", detectedWallets);
+      if (!targetWallet) {
+        const cancelledMsg =
+          "Withdrawal cancelled before sending because no wallet extension was selected.";
+        setFeedback({ kind: "info", text: cancelledMsg });
+        return { ok: false, error: cancelledMsg };
+      }
+      setSelectedWalletId(targetWallet.id);
+      writeStoredWalletId(targetWallet.id);
+    }
+
+    let transferId: string | null = null;
+
     try {
-      const res = await sendWalletUsdt(token, payload);
-      setProfile(res.updatedUser);
+      const sendRes = await sendWalletUsdt(token, payload);
+      transferId = sendRes.transfer.id;
+      const destinationAddress = sendRes.transfer.walletAddress;
+      setProfile(sendRes.updatedUser);
+
+      const signature = await confirmWithdrawalWithWallet(targetWallet, {
+        transferId,
+        amountCents: payload.amount,
+        toAddress: destinationAddress,
+        expectedFromAddress: expectedAddress,
+      });
+
+      const confirmRes = await confirmWalletSend(token, {
+        transferId,
+        signature,
+      });
+      setProfile(confirmRes.updatedUser);
       setFeedback({
         kind: "success",
-        text: `Sent ${formatCents(res.amount)} USDT to ${formatAddress(res.transfer.walletAddress, 6, 6)}.`,
+        text: `Confirmed and sent ${formatCents(payload.amount)} USDT to ${formatAddress(destinationAddress, 6, 6)}.`,
       });
       await refreshWorkspace();
       return { ok: true };
     } catch (err) {
+      if (transferId) {
+        const failureReason =
+          err instanceof WalletConfirmationError
+            ? err.message
+            : getApiErrorMessage(err);
+        try {
+          const refundRes = await refundWalletSend(token, {
+            transferId,
+            reason: failureReason,
+          });
+          setProfile(refundRes.updatedUser);
+          await refreshWorkspace();
+          const refundMsg = `Wallet transaction was not confirmed (${failureReason}). Refunded ${formatCents(payload.amount)} to your Trading Tokens balance.`;
+          setFeedback({ kind: "error", text: refundMsg });
+          return { ok: false, error: refundMsg };
+        } catch (refundErr) {
+          const combinedMsg = `Wallet confirmation failed (${failureReason}), and automatic refund failed: ${getApiErrorMessage(refundErr)}`;
+          setFeedback({ kind: "error", text: combinedMsg });
+          return { ok: false, error: combinedMsg };
+        }
+      }
       return { ok: false, error: getApiErrorMessage(err) };
+    }
+  };
+
+  const handleRefundPendingWithdraw = async (transferId: string) => {
+    setFeedback(null);
+    const token = await getAccessToken();
+    if (!token) {
+      setFeedback({ kind: "error", text: "Please connect your wallet first." });
+      return;
+    }
+
+    try {
+      const res = await refundWalletSend(token, {
+        transferId,
+        reason: "Refunded unconfirmed withdrawal by user",
+      });
+      setProfile(res.updatedUser);
+      setFeedback({
+        kind: res.refunded ? "success" : "info",
+        text: res.refunded
+          ? `Refunded unconfirmed withdrawal (${formatCents(res.amount)}) back to your Trading Tokens balance.`
+          : "This withdrawal transfer was already refunded.",
+      });
+      await refreshWorkspace();
+    } catch (err) {
+      setFeedback({ kind: "error", text: getApiErrorMessage(err) });
     }
   };
 
@@ -754,15 +961,41 @@ function App() {
 
   const handleRefreshAccount = async () => {
     try {
-      const bundle = await fetchAccountBundle();
-      if (bundle) {
-        setProfile(bundle.profile);
-        setPositions(bundle.positions);
+      const [bundle, ordersResult] = await Promise.all([
+        fetchAccountBundle(),
+        selectedMarketId
+          ? fetchMarketOpenOrders(selectedMarketId)
+              .then((orders) => ({ ok: true as const, orders }))
+              .catch((err: unknown) => ({ ok: false as const, err }))
+          : Promise.resolve(null),
+      ]);
+
+      if (ordersResult?.ok) {
+        setSelectedMarketOrders(ordersResult.orders);
       }
-      if (selectedMarketId) {
-        const orders = await fetchMarketOpenOrders(selectedMarketId);
-        setSelectedMarketOrders(orders);
+
+      if (!bundle) {
+        setFeedback({
+          kind: "error",
+          text: isConnected
+            ? "Session token unavailable. Please reconnect your wallet."
+            : "Please connect your wallet first.",
+        });
+        return;
       }
+
+      applyAccountBundle(bundle);
+
+      const firstError =
+        bundle.error ??
+        (ordersResult && !ordersResult.ok ? ordersResult.err : null);
+      if (firstError) {
+        setFeedback({ kind: "error", text: getApiErrorMessage(firstError) });
+        return;
+      }
+
+      setApiOnline(true);
+      setFeedback((prev) => (prev?.kind === "error" ? null : prev));
     } catch (err) {
       setFeedback({ kind: "error", text: getApiErrorMessage(err) });
     }
@@ -772,22 +1005,43 @@ function App() {
     username: string | null,
   ): Promise<UserProfile> => {
     setFeedback(null);
-    const token = await getAccessToken();
-    if (!token) {
-      const msg = "Please connect your wallet first.";
-      setFeedback({ kind: "error", text: msg });
-      throw new Error(msg);
-    }
+    const hadProfile = effectiveProfile !== null;
 
     try {
+      const token = await getAccessToken();
+      if (!token) {
+        throw new Error(
+          isConnected
+            ? "Session token unavailable. Please reconnect your wallet."
+            : "Please connect your wallet first.",
+        );
+      }
+
       const updated = await updateUsername(token, username);
       setProfile(updated);
+      setApiOnline(true);
       setFeedback({
         kind: "success",
         text: updated.username
           ? `Username updated to "${updated.username}".`
           : "Username cleared.",
       });
+
+      if (!hadProfile) {
+        const [positionsResult, ordersResult] = await Promise.allSettled([
+          getPositions(token),
+          selectedMarketId
+            ? fetchMarketOpenOrders(selectedMarketId)
+            : Promise.resolve(null),
+        ]);
+        if (positionsResult.status === "fulfilled") {
+          setPositions(positionsResult.value);
+        }
+        if (ordersResult.status === "fulfilled" && ordersResult.value) {
+          setSelectedMarketOrders(ordersResult.value);
+        }
+      }
+
       return updated;
     } catch (err) {
       const msg = getApiErrorMessage(err);
@@ -987,6 +1241,13 @@ function App() {
 
           {activeView === "user" && (
             <UserWindow
+              key={
+                isConnected
+                  ? claims && typeof claims.sub === "string"
+                    ? claims.sub
+                    : "connected"
+                  : "disconnected"
+              }
               isConnected={isConnected}
               address={displayAddress}
               profile={effectiveProfile}
@@ -1007,6 +1268,7 @@ function App() {
               onUpdateUsername={handleUpdateUsername}
               onAddUsdt={handleAddUsdt}
               onSendUsdt={handleSendUsdt}
+              onRefundPendingWithdraw={handleRefundPendingWithdraw}
               onCancelOrder={handleCancelOrder}
               onRedeemShares={handleRedeemShares}
               onOpenMarket={handleOpenMarketFromPanel}
@@ -1017,6 +1279,15 @@ function App() {
           )}
         </div>
       </main>
+
+      <WalletSelectorModal
+        open={walletPicker.open}
+        purpose={walletPicker.purpose}
+        wallets={walletPicker.wallets}
+        submitting={connecting}
+        onSelect={handleWalletPickerSelect}
+        onClose={handleWalletPickerClose}
+      />
     </div>
   );
 }

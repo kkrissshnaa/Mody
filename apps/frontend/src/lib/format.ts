@@ -1,3 +1,9 @@
+import type {
+  Market,
+  MarketSortOption,
+  OrderbookSummary,
+} from "../types/market";
+
 export const CENTS_PER_DOLLAR = 100;
 export const COLLATERAL_PER_SHARE_PAIR = 100;
 export const MAX_POSTGRES_INT32 = 2_147_483_647;
@@ -213,4 +219,158 @@ export function formatCentsInput(cents: number | null | undefined): string {
   }
   const rounded = normalizeZero(Math.round(cents));
   return (rounded / CENTS_PER_DOLLAR).toFixed(2);
+}
+
+function summarizeBookActivity(book: OrderbookSummary | null | undefined): {
+  orders: number;
+  depthQty: number;
+  hasTwoSidedQuote: boolean;
+} {
+  if (!book) {
+    return { orders: 0, depthQty: 0, hasTwoSidedQuote: false };
+  }
+
+  const bids = Array.isArray(book.bids) ? book.bids : [];
+  const asks = Array.isArray(book.asks) ? book.asks : [];
+  let orders = 0;
+  let depthQty = 0;
+
+  for (const level of bids) {
+    if (isFiniteNumber(level.orderCount) && level.orderCount > 0) {
+      orders += level.orderCount;
+    }
+    if (isFiniteNumber(level.qty) && level.qty > 0) {
+      depthQty += level.qty;
+    }
+  }
+  for (const level of asks) {
+    if (isFiniteNumber(level.orderCount) && level.orderCount > 0) {
+      orders += level.orderCount;
+    }
+    if (isFiniteNumber(level.qty) && level.qty > 0) {
+      depthQty += level.qty;
+    }
+  }
+
+  const hasTwoSidedQuote =
+    (isFiniteNumber(book.bestBid) && isFiniteNumber(book.bestAsk)) ||
+    (bids.length > 0 && asks.length > 0);
+
+  return { orders, depthQty, hasTwoSidedQuote };
+}
+
+/**
+ * Computes a deterministic market relevance/activity score from total order activity,
+ * resting orderbook orders/depth, minted share pairs, and two-sided quote liquidity.
+ */
+export function getMarketActivityScore(market: Market): number {
+  const yesStats = summarizeBookActivity(market.yesOrderbook);
+  const noStats = summarizeBookActivity(market.noOrderbook);
+
+  const orderCount =
+    isFiniteNumber(market.orderCount) && market.orderCount > 0
+      ? market.orderCount
+      : 0;
+  const totalQty =
+    isFiniteNumber(market.totalQty) && market.totalQty > 0
+      ? market.totalQty
+      : 0;
+  const activeOrderbookOrders = yesStats.orders + noStats.orders;
+  const restingDepthQty = yesStats.depthQty + noStats.depthQty;
+  const twoSidedBonus =
+    yesStats.hasTwoSidedQuote || noStats.hasTwoSidedQuote ? 3 : 0;
+
+  return (
+    orderCount * 10 +
+    activeOrderbookOrders * 5 +
+    totalQty * 2 +
+    restingDepthQty +
+    twoSidedBonus
+  );
+}
+
+function parseTimestampMs(value: string | null | undefined): number {
+  if (!value) {
+    return Number.NEGATIVE_INFINITY;
+  }
+  const ms = Date.parse(value);
+  return Number.isFinite(ms) ? ms : Number.NEGATIVE_INFINITY;
+}
+
+function compareTimestampsDesc(
+  aValue: string | null | undefined,
+  bValue: string | null | undefined,
+): number {
+  const aMs = parseTimestampMs(aValue);
+  const bMs = parseTimestampMs(bValue);
+  if (aMs !== bMs) {
+    return bMs - aMs;
+  }
+  return 0;
+}
+
+function compareIdsAsc(aId: string, bId: string): number {
+  if (aId === bId) {
+    return 0;
+  }
+  return aId < bId ? -1 : 1;
+}
+
+/**
+ * Returns a new array of markets sorted either by relevance/activity ("hot")
+ * or strictly by creation timestamp descending ("newest").
+ */
+export function sortMarkets(
+  markets: ReadonlyArray<Market>,
+  sortBy: MarketSortOption = "hot",
+): Market[] {
+  if (markets.length <= 1) {
+    return [...markets];
+  }
+
+  if (sortBy === "newest") {
+    return [...markets].sort((a, b) => {
+      const createdDiff = compareTimestampsDesc(a.createdAt, b.createdAt);
+      if (createdDiff !== 0) {
+        return createdDiff;
+      }
+      const updatedDiff = compareTimestampsDesc(a.updatedAt, b.updatedAt);
+      if (updatedDiff !== 0) {
+        return updatedDiff;
+      }
+      return compareIdsAsc(a.id, b.id);
+    });
+  }
+
+  const scores = new Map<Market, number>();
+  for (const market of markets) {
+    scores.set(market, getMarketActivityScore(market));
+  }
+
+  return [...markets].sort((a, b) => {
+    const aResolved = a.resolution !== null ? 1 : 0;
+    const bResolved = b.resolution !== null ? 1 : 0;
+    if (aResolved !== bResolved) {
+      return aResolved - bResolved;
+    }
+
+    const scoreDiff =
+      (scores.get(b) ?? getMarketActivityScore(b)) -
+      (scores.get(a) ?? getMarketActivityScore(a));
+    if (scoreDiff !== 0) {
+      return scoreDiff;
+    }
+
+    const updatedDiff = compareTimestampsDesc(a.updatedAt, b.updatedAt);
+    if (updatedDiff !== 0) {
+      return updatedDiff;
+    }
+
+    const createdDiff = compareTimestampsDesc(a.createdAt, b.createdAt);
+    if (createdDiff !== 0) {
+      return createdDiff;
+    }
+
+    return compareIdsAsc(a.id, b.id);
+  });
 }

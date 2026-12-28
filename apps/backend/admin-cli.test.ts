@@ -4,9 +4,8 @@ import type { CliIo } from "./admin-cli";
 
 process.env.DATABASE_URL ??= "postgresql://user:pass@localhost:5432/test";
 
-const { getCliHelpText, parseCliArgs, runAdminCli } = await import(
-  "./admin-cli"
-);
+const { getCliHelpText, parseCliArgs, runAdminCli, SEED_MARKETS } =
+  await import("./admin-cli");
 
 interface MockUser {
   id: string;
@@ -170,16 +169,32 @@ function createMockCliDb(initial?: Partial<MockCliState>) {
       },
       findMany: async ({
         where,
+        select,
       }: {
         where?: { resolution?: null | { not: null } };
+        select?: Record<string, boolean>;
       } = {}) => {
-        return state.markets
+        const rows = state.markets
           .filter((m) => {
             if (!where || where.resolution === undefined) return true;
             if (where.resolution === null) return m.resolution === null;
             return m.resolution !== null;
           })
           .sort((a, b) => b.createdAt.getTime() - a.createdAt.getTime());
+
+        if (!select) {
+          return rows;
+        }
+
+        return rows.map((row) => {
+          const picked: Record<string, unknown> = {};
+          for (const [key, enabled] of Object.entries(select)) {
+            if (enabled && key in row) {
+              picked[key] = row[key as keyof MockMarket];
+            }
+          }
+          return picked;
+        });
       },
       findUnique: async ({ where }: { where: { id: string } }) =>
         state.markets.find((m) => m.id === where.id) ?? null,
@@ -670,6 +685,14 @@ describe("runAdminCli", () => {
 
     const errorCases: Array<{ argv: string[]; answers?: string[]; match: string }> = [
       {
+        argv: ["seed", "--bogus"],
+        match: 'Unknown flag "--bogus"',
+      },
+      {
+        argv: ["seed", "extra"],
+        match: 'Unexpected argument "extra"',
+      },
+      {
         argv: ["unknown-cmd"],
         match: 'Unknown command "unknown-cmd"',
       },
@@ -735,5 +758,95 @@ describe("runAdminCli", () => {
       expect(errors).toHaveLength(1);
       expect(errors[0]).toContain(testCase.match);
     }
+  });
+
+  it("seeds 6 diverse open sample markets idempotently and skips duplicate titles on repeat runs", async () => {
+    expect(SEED_MARKETS).toHaveLength(6);
+    expect(parseCliArgs(["SEED"])).toEqual({
+      command: "seed",
+      flags: {},
+      positionals: [],
+    });
+    expect(getCliHelpText()).toContain("seed");
+
+    const { db, getState } = createMockCliDb();
+
+    // Initial seed creates all 6 open markets
+    const io1 = createScriptedIo();
+    const code1 = await runAdminCli(["seed"], { db, io: io1.io });
+    expect(code1).toBe(0);
+    expect(io1.errors).toHaveLength(0);
+    expect(getState().markets).toHaveLength(6);
+    for (const sample of SEED_MARKETS) {
+      const found = getState().markets.find((m) => m.title === sample.title);
+      expect(found).toBeDefined();
+      expect(found).toMatchObject({
+        title: sample.title,
+        description: sample.description,
+        resolutionDescription: sample.resolutionDescription,
+        totalQty: 0,
+        resolution: null,
+        yesOrderbook: { bids: [], asks: [] },
+        noOrderbook: { bids: [], asks: [] },
+      });
+    }
+    expect(io1.logs.join("\n")).toContain(
+      "Seed complete: created 6, skipped 0 market(s).",
+    );
+
+    // Repeat seed run is idempotent and skips all 6 duplicates
+    const io2 = createScriptedIo();
+    const code2 = await runAdminCli(["seed"], { db, io: io2.io });
+    expect(code2).toBe(0);
+    expect(io2.errors).toHaveLength(0);
+    expect(getState().markets).toHaveLength(6);
+    expect(io2.logs.join("\n")).toContain(
+      "Seed complete: created 0, skipped 6 market(s).",
+    );
+
+    // Partial pre-existing titles (including resolved or different casing) only create missing ones
+    const now = new Date();
+    const partialCtx = createMockCliDb({
+      markets: [
+        {
+          id: "existing-1",
+          title: SEED_MARKETS[0]!.title,
+          description: "Custom existing description",
+          resolutionDescription: "Custom existing resolution",
+          yesOrderbook: { bids: [], asks: [] },
+          noOrderbook: { bids: [], asks: [] },
+          totalQty: 5,
+          resolution: "Yes",
+          creatorId: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+        {
+          id: "existing-2",
+          title: `  ${SEED_MARKETS[2]!.title.toLowerCase()}  `,
+          description: "Already seeded",
+          resolutionDescription: "Already seeded",
+          yesOrderbook: { bids: [], asks: [] },
+          noOrderbook: { bids: [], asks: [] },
+          totalQty: 0,
+          resolution: null,
+          creatorId: null,
+          createdAt: now,
+          updatedAt: now,
+        },
+      ],
+    });
+
+    const io3 = createScriptedIo();
+    const code3 = await runAdminCli(["seed"], { db: partialCtx.db, io: io3.io });
+    expect(code3).toBe(0);
+    expect(io3.errors).toHaveLength(0);
+    expect(partialCtx.getState().markets).toHaveLength(6);
+    expect(partialCtx.getState().markets[0]?.description).toBe(
+      "Custom existing description",
+    );
+    expect(io3.logs.join("\n")).toContain(
+      "Seed complete: created 4, skipped 2 market(s).",
+    );
   });
 });

@@ -13,6 +13,7 @@ import {
   type Prisma,
   prisma,
   TransferDirection,
+  TransferStatus,
 } from "db";
 import { extractAdminKey, isRequestAdmin } from "./admin-state";
 import {
@@ -61,8 +62,58 @@ import {
   parseUpdateUsernamePayload,
   parseWalletAddPayload,
   parseWalletSendPayload,
+  parseWalletTransferConfirmPayload,
+  parseWalletTransferRefundPayload,
   parseWalletTransfersQuery,
 } from "./validators";
+
+const PENDING_WITHDRAWAL_TIMEOUT_MS = 2 * 60 * 1000;
+
+async function reconcileExpiredPendingWithdrawals(userId: string) {
+  const cutoff = new Date(Date.now() - PENDING_WITHDRAWAL_TIMEOUT_MS);
+  const expiredCandidates = await prisma.walletTransfer.findMany({
+    where: {
+      userId,
+      direction: TransferDirection.WithdrawToWallet,
+      status: TransferStatus.Pending,
+      createdAt: { lt: cutoff },
+    },
+    select: { id: true, amount: true },
+  });
+
+  if (expiredCandidates.length === 0) {
+    return;
+  }
+
+  await prisma.$transaction(async (tx) => {
+    const current = await lockUser(tx, userId);
+    let totalRefunded = 0;
+
+    for (const candidate of expiredCandidates) {
+      const updated = await tx.walletTransfer.updateMany({
+        where: {
+          id: candidate.id,
+          userId,
+          direction: TransferDirection.WithdrawToWallet,
+          status: TransferStatus.Pending,
+          createdAt: { lt: cutoff },
+        },
+        data: {
+          status: TransferStatus.Refunded,
+          reason: "Wallet transaction confirmation timed out",
+        },
+      });
+
+      if (updated.count === 1) {
+        totalRefunded += candidate.amount;
+      }
+    }
+
+    if (totalRefunded > 0) {
+      await creditLockedUser(tx, current, totalRefunded, 0);
+    }
+  });
+}
 
 function handleRouteError(res: Response, error: unknown, label: string): void {
   if (error instanceof HttpError) {
@@ -114,18 +165,21 @@ function resolveOrderStatus(filledQty: number, remainingQty: number): OrderStatu
 
 function getCorsOriginOption(): boolean | string[] {
   const raw = process.env.CORS_ORIGIN?.trim();
-  if (!raw) return true;
+  if (!raw || raw === "*") return true;
   const origins = raw
     .split(",")
-    .map((origin) => origin.trim())
+    .map((origin) => origin.trim().replace(/\/+$/, ""))
     .filter(Boolean);
-  return origins.length > 0 ? origins : true;
+  if (origins.length === 0 || origins.includes("*")) {
+    return true;
+  }
+  return origins;
 }
 
 export const app = express();
 
-app.use(express.json());
 app.use(cors({ origin: getCorsOriginOption() }));
+app.use(express.json());
 
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   if (err instanceof SyntaxError && "body" in err) {
@@ -160,6 +214,11 @@ app.get("/markets", async (req, res) => {
     const markets = await prisma.market.findMany({
       where,
       orderBy: { createdAt: "desc" },
+      include: {
+        _count: {
+          select: { orders: true },
+        },
+      },
     });
 
     res.json({ markets: markets.map(formatMarketSummary) });
@@ -282,6 +341,7 @@ app.post("/wallet/add", middleware, async (req, res) => {
         data: {
           userId,
           direction: TransferDirection.DepositFromWallet,
+          status: TransferStatus.Confirmed,
           asset,
           amount,
           walletAddress,
@@ -318,6 +378,8 @@ app.post("/wallet/send", middleware, async (req, res) => {
       userAddress,
     );
 
+    await reconcileExpiredPendingWithdrawals(userId);
+
     const result = await prisma.$transaction(async (tx) => {
       const current = await lockUser(tx, userId);
       const withdrawableBalance = Math.max(
@@ -344,6 +406,7 @@ app.post("/wallet/send", middleware, async (req, res) => {
         data: {
           userId,
           direction: TransferDirection.WithdrawToWallet,
+          status: TransferStatus.Pending,
           asset,
           amount,
           walletAddress: toAddress,
@@ -365,6 +428,149 @@ app.post("/wallet/send", middleware, async (req, res) => {
   }
 });
 
+app.post("/wallet/send/confirm", middleware, async (req, res) => {
+  if (!req.user) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+
+  const userId = req.user.id;
+
+  try {
+    const { transferId } = parseWalletTransferConfirmPayload(req.body);
+
+    const result = await prisma.$transaction(async (tx) => {
+      await lockUser(tx, userId);
+
+      const transfer = await tx.walletTransfer.findFirst({
+        where: {
+          id: transferId,
+          userId,
+          direction: TransferDirection.WithdrawToWallet,
+        },
+      });
+
+      if (!transfer) {
+        throw new HttpError(404, "Withdrawal transfer not found");
+      }
+
+      if (transfer.status === TransferStatus.Refunded) {
+        throw new HttpError(
+          409,
+          "Withdrawal was already refunded and cannot be confirmed",
+        );
+      }
+
+      if (transfer.status === TransferStatus.Pending) {
+        await tx.walletTransfer.updateMany({
+          where: {
+            id: transferId,
+            userId,
+            direction: TransferDirection.WithdrawToWallet,
+            status: TransferStatus.Pending,
+          },
+          data: {
+            status: TransferStatus.Confirmed,
+            reason: null,
+          },
+        });
+      }
+
+      const [updatedTransfer, updatedUser] = await Promise.all([
+        tx.walletTransfer.findUniqueOrThrow({ where: { id: transferId } }),
+        tx.user.findUniqueOrThrow({
+          where: { id: userId },
+          select: USER_BALANCE_SELECT,
+        }),
+      ]);
+
+      return {
+        transfer: updatedTransfer,
+        updatedUser: formatUserBalance(updatedUser),
+      };
+    });
+
+    res.json(result);
+  } catch (error) {
+    handleRouteError(res, error, "POST /wallet/send/confirm");
+  }
+});
+
+app.post("/wallet/send/refund", middleware, async (req, res) => {
+  if (!req.user) {
+    res.status(401).json({ error: "Unauthorized" });
+    return;
+  }
+
+  const userId = req.user.id;
+
+  try {
+    const { transferId, reason } = parseWalletTransferRefundPayload(req.body);
+
+    const result = await prisma.$transaction(async (tx) => {
+      const current = await lockUser(tx, userId);
+
+      const transfer = await tx.walletTransfer.findFirst({
+        where: {
+          id: transferId,
+          userId,
+          direction: TransferDirection.WithdrawToWallet,
+        },
+      });
+
+      if (!transfer) {
+        throw new HttpError(404, "Withdrawal transfer not found");
+      }
+
+      if (transfer.status === TransferStatus.Confirmed) {
+        throw new HttpError(
+          409,
+          "Withdrawal transaction was already confirmed and cannot be refunded",
+        );
+      }
+
+      const updated = await tx.walletTransfer.updateMany({
+        where: {
+          id: transferId,
+          userId,
+          direction: TransferDirection.WithdrawToWallet,
+          status: TransferStatus.Pending,
+        },
+        data: {
+          status: TransferStatus.Refunded,
+          reason,
+        },
+      });
+
+      let refunded = false;
+      if (updated.count === 1) {
+        await creditLockedUser(tx, current, transfer.amount, 0);
+        refunded = true;
+      }
+
+      const [updatedTransfer, updatedUser] = await Promise.all([
+        tx.walletTransfer.findUniqueOrThrow({ where: { id: transferId } }),
+        tx.user.findUniqueOrThrow({
+          where: { id: userId },
+          select: USER_BALANCE_SELECT,
+        }),
+      ]);
+
+      return {
+        refunded,
+        alreadyRefunded: !refunded,
+        amount: transfer.amount,
+        transfer: updatedTransfer,
+        updatedUser: formatUserBalance(updatedUser),
+      };
+    });
+
+    res.json(result);
+  } catch (error) {
+    handleRouteError(res, error, "POST /wallet/send/refund");
+  }
+});
+
 app.get("/wallet/transfers", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
@@ -375,6 +581,8 @@ app.get("/wallet/transfers", middleware, async (req, res) => {
     const { direction, limit, offset } = parseWalletTransfersQuery(
       req.query as Record<string, unknown>,
     );
+
+    await reconcileExpiredPendingWithdrawals(req.user.id);
 
     const transfers = await prisma.walletTransfer.findMany({
       where: {
@@ -1200,6 +1408,18 @@ app.post("/redeem", middleware, async (req, res) => {
   }
 });
 
+const LEAN_MARKET_SELECT = {
+  id: true,
+  title: true,
+  description: true,
+  resolutionDescription: true,
+  totalQty: true,
+  resolution: true,
+  creatorId: true,
+  createdAt: true,
+  updatedAt: true,
+} as const;
+
 async function handleGetCurrentUser(
   req: Request,
   res: Response,
@@ -1211,10 +1431,12 @@ async function handleGetCurrentUser(
   }
 
   try {
-    const user = await prisma.user.findUnique({
-      where: { id: req.user.id },
-      select: USER_BALANCE_SELECT,
-    });
+    const user =
+      req.freshUserProfile ??
+      (await prisma.user.findUnique({
+        where: { id: req.user.id },
+        select: USER_BALANCE_SELECT,
+      }));
 
     if (!user) {
       throw new HttpError(404, "User not found");
@@ -1271,13 +1493,13 @@ app.get("/position", middleware, async (req, res) => {
         ...(marketId ? { marketId } : {}),
         ...(includeZero ? {} : { qty: { gt: 0 } }),
       },
-      include: { market: true },
+      include: { market: { select: LEAN_MARKET_SELECT } },
     });
 
     res.json({
       positions: positions.map((pos) => ({
         ...pos,
-        market: pos.market ? formatMarketSummary(pos.market) : undefined,
+        market: pos.market ?? undefined,
       })),
     });
   } catch (error) {
@@ -1299,17 +1521,24 @@ async function handleHistory(req: Request, res: Response) {
       ...(req.query as Record<string, unknown>),
     };
 
-    const { marketId, orderType, status, limit, offset } =
+    const { marketId, orderType, statuses, limit, offset } =
       parseHistoryQuery(source);
+
+    const statusFilter =
+      statuses && statuses.length > 1
+        ? { in: statuses }
+        : statuses && statuses.length === 1
+          ? statuses[0]
+          : undefined;
 
     const orders = await prisma.orderHistory.findMany({
       where: {
         userId: req.user.id,
         ...(marketId ? { marketId } : {}),
         ...(orderType ? { orderType } : {}),
-        ...(status ? { status } : {}),
+        ...(statusFilter !== undefined ? { status: statusFilter } : {}),
       },
-      include: { market: true },
+      include: { market: { select: LEAN_MARKET_SELECT } },
       orderBy: { createdAt: "desc" },
       take: limit,
       skip: offset,
@@ -1318,7 +1547,7 @@ async function handleHistory(req: Request, res: Response) {
     res.json({
       orders: orders.map((order) => ({
         ...order,
-        market: order.market ? formatMarketSummary(order.market) : undefined,
+        market: order.market ?? undefined,
       })),
       pagination: { limit, offset },
     });

@@ -79,6 +79,7 @@ const POST_ALLOWED_FLAGS = new Set([
   "resolutionDescription",
   "help",
 ]);
+const SEED_ALLOWED_FLAGS = new Set(["help"]);
 const LIST_ALLOWED_FLAGS = new Set(["status", "help"]);
 const RESOLVE_ALLOWED_FLAGS = new Set([
   "id",
@@ -90,6 +91,7 @@ const RESOLVE_ALLOWED_FLAGS = new Set([
 ]);
 const ALL_ALLOWED_FLAGS = new Set([
   ...POST_ALLOWED_FLAGS,
+  ...SEED_ALLOWED_FLAGS,
   ...LIST_ALLOWED_FLAGS,
   ...RESOLVE_ALLOWED_FLAGS,
 ]);
@@ -97,6 +99,7 @@ const ALL_ALLOWED_FLAGS = new Set([
 const COMMAND_ALLOWED_FLAGS: Record<string, Set<string>> = {
   post: POST_ALLOWED_FLAGS,
   create: POST_ALLOWED_FLAGS,
+  seed: SEED_ALLOWED_FLAGS,
   list: LIST_ALLOWED_FLAGS,
   resolve: RESOLVE_ALLOWED_FLAGS,
   interactive: ALL_ALLOWED_FLAGS,
@@ -136,6 +139,57 @@ function parseResolutionInput(raw: string): PositionType {
   throw new Error("Resolution outcome must be 'Yes' or 'No'.");
 }
 
+export interface SeedMarketInput {
+  title: string;
+  description: string;
+  resolutionDescription: string;
+}
+
+export const SEED_MARKETS: ReadonlyArray<SeedMarketInput> = [
+  {
+    title: "Bitcoin above $150,000 by year-end?",
+    description:
+      "Predict whether BTC/USD spot trades above $150,000 at any daily UTC close before the end of the calendar year.",
+    resolutionDescription:
+      "Resolves Yes if the Coinbase BTC-USD daily UTC close exceeds $150,000.00 on or before December 31; otherwise resolves No.",
+  },
+  {
+    title: "Federal Reserve cuts rates by at least 50 bps this year?",
+    description:
+      "Predict whether the U.S. FOMC lowers the federal funds target upper bound by 50 basis points or more in cumulative cuts this year.",
+    resolutionDescription:
+      "Resolves Yes based on official Federal Reserve FOMC announcements showing >= 50 bps cumulative reduction from the start-of-year upper bound; otherwise No.",
+  },
+  {
+    title: "Open-weight AI model scores above 90% on SWE-bench Verified?",
+    description:
+      "Predict whether a publicly downloadable open-weight model achieves strictly above 90.0% on the official SWE-bench Verified leaderboard.",
+    resolutionDescription:
+      "Resolves Yes when the official SWE-bench Verified leaderboard publishes a verified score > 90.0% for a model with publicly released open weights.",
+  },
+  {
+    title: "Global surface temperature sets a new annual record?",
+    description:
+      "Predict whether NASA GISS global annual land-and-ocean temperature anomaly surpasses the previous all-time calendar-year high.",
+    resolutionDescription:
+      "Resolves Yes if the NASA GISS GISTEMP annual global temperature anomaly for the calendar year strictly exceeds all prior recorded years; otherwise No.",
+  },
+  {
+    title: "Champions League final goes to extra time or penalties?",
+    description:
+      "Predict whether the upcoming UEFA Champions League final finishes level after 90 minutes plus stoppage time.",
+    resolutionDescription:
+      "Resolves Yes if the official UEFA match report lists the score tied at the end of regulation time (90 minutes plus stoppage time); otherwise No.",
+  },
+  {
+    title: "SpaceX completes an orbital Starship payload deployment?",
+    description:
+      "Predict whether a SpaceX Starship flight reaches orbital velocity parameters and deploys a test or commercial payload in orbit.",
+    resolutionDescription:
+      "Resolves Yes upon official SpaceX confirmation and orbital tracking verification of payload deployment from a Starship upper stage.",
+  },
+];
+
 export function getCliHelpText(): string {
   return [
     "Prediction Market Admin CLI",
@@ -143,11 +197,13 @@ export function getCliHelpText(): string {
     "Usage:",
     "  bun run admin                                  Interactive admin menu",
     "  bun run admin post --name <title> --description <text> [--resolution <text>]",
+    "  bun run admin seed",
     "  bun run admin list [--status open|resolved]",
     "  bun run admin resolve --id <marketId> --outcome <Yes|No>",
     "",
     "Commands:",
     "  post (create)  Post a new bet / prediction with name & description",
+    "  seed           Seed sample open prediction markets (skips existing titles)",
     "  list           List prediction markets",
     "  resolve        Resolve an open market and refund resting orders",
     "  help           Show this help message",
@@ -223,6 +279,39 @@ async function handlePostCommand(
   io.log(`  Description: ${market.description}`);
   io.log(`  Resolution criteria: ${market.resolutionDescription}`);
   return market;
+}
+
+async function handleSeedCommand(db: PrismaClient, io: CliIo) {
+  const existingMarkets = await db.market.findMany({
+    select: { title: true },
+  });
+  const existingTitles = new Set(
+    existingMarkets.map((market) => market.title.trim().toLowerCase()),
+  );
+
+  let createdCount = 0;
+  let skippedCount = 0;
+  const createdMarkets = [];
+
+  for (const sample of SEED_MARKETS) {
+    const normalizedTitle = sample.title.trim().toLowerCase();
+    if (existingTitles.has(normalizedTitle)) {
+      skippedCount += 1;
+      io.log(`Skipped existing "${sample.title}"`);
+      continue;
+    }
+
+    const market = await createPredictionMarket(db, sample);
+    existingTitles.add(normalizedTitle);
+    createdMarkets.push(market);
+    createdCount += 1;
+    io.log(`Created prediction "${market.title}" (${market.id})`);
+  }
+
+  io.log(
+    `Seed complete: created ${createdCount}, skipped ${skippedCount} market(s).`,
+  );
+  return createdMarkets;
 }
 
 async function handleListCommand(
@@ -352,6 +441,10 @@ export async function runAdminCli(
 
     if (command === "post" || command === "create") {
       await handlePostCommand(db, flags, io, false);
+      return 0;
+    }
+    if (command === "seed") {
+      await handleSeedCommand(db, io);
       return 0;
     }
     if (command === "list") {

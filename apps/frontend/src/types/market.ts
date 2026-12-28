@@ -6,9 +6,13 @@ export type OrderStatus = "Open" | "Partial" | "Filled" | "Cancelled";
 
 export type MarketStatusFilter = "open" | "resolved";
 
+export type MarketSortOption = "hot" | "newest";
+
 export type BookSide = "bid" | "ask";
 
 export type TransferDirection = "DepositFromWallet" | "WithdrawToWallet";
+
+export type TransferStatus = "Pending" | "Confirmed" | "Refunded";
 
 export type WalletAsset = "USDT";
 
@@ -33,6 +37,7 @@ export interface Market {
   yesOrderbook: OrderbookSummary;
   noOrderbook: OrderbookSummary;
   totalQty: number;
+  orderCount?: number;
   resolution: PositionType | null;
   creatorId: string | null;
   createdAt: string;
@@ -67,9 +72,11 @@ export interface WalletTransfer {
   id: string;
   userId: string;
   direction: TransferDirection;
+  status?: TransferStatus;
   asset: WalletAsset;
   amount: number;
   walletAddress: string;
+  reason?: string | null;
   createdAt: string;
 }
 
@@ -95,6 +102,29 @@ export interface WalletSendPayload {
 export interface WalletSendResponse {
   direction: "WithdrawToWallet";
   asset: WalletAsset;
+  amount: number;
+  transfer: WalletTransfer;
+  updatedUser: UserProfile;
+}
+
+export interface WalletSendConfirmPayload {
+  transferId: string;
+  signature?: string;
+}
+
+export interface WalletSendConfirmResponse {
+  transfer: WalletTransfer;
+  updatedUser: UserProfile;
+}
+
+export interface WalletSendRefundPayload {
+  transferId: string;
+  reason?: string;
+}
+
+export interface WalletSendRefundResponse {
+  refunded: boolean;
+  alreadyRefunded: boolean;
   amount: number;
   transfer: WalletTransfer;
   updatedUser: UserProfile;
@@ -149,7 +179,7 @@ export interface OrderHistoryItem {
 export interface HistoryQueryParams {
   marketId?: string;
   orderType?: OrderType;
-  status?: OrderStatus;
+  status?: OrderStatus | string;
   limit?: number;
   offset?: number;
 }
