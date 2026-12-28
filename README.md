@@ -1,4 +1,4 @@
-<img src="./apps/frontend/public/mody-logo.png" alt="mody logo" width="84" />
+<img src="./apps/frontend/src/assets/mody-logo-bg.png" alt="mody logo" width="84" />
 
 # mody
 
