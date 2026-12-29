@@ -2,6 +2,11 @@ import crypto from "node:crypto";
 import { createClient, type SupabaseClient } from "@supabase/supabase-js";
 import type { NextFunction, Request, Response } from "express";
 import { prisma } from "db";
+import {
+  isDatabaseUnavailableError,
+  sanitizeEnvValue,
+  sanitizeLogMessage,
+} from "./env";
 import { USER_BALANCE_SELECT, type UserBalanceRecord } from "./market-service";
 
 export interface AuthenticatedUser {
@@ -43,18 +48,26 @@ type AuthResolutionResult =
     }
   | {
       ok: false;
-      status: 401 | 403 | 500;
+      status: 401 | 403 | 500 | 503;
       error: string;
     };
+
+class AuthServiceUnavailableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = "AuthServiceUnavailableError";
+  }
+}
 
 let supabaseAdminClient: SupabaseClient | null = null;
 const authCache = new Map<string, AuthCacheEntry>();
 const inFlightAuth = new Map<string, Promise<AuthResolutionResult>>();
 let cacheEpoch = 0;
 
-/** Clears cached bearer token verifications and in-flight auth deduplication state. */
+/** Clears cached bearer token verifications, Supabase client state, and in-flight auth deduplication state. */
 export function clearMiddlewareCaches(): void {
   cacheEpoch += 1;
+  supabaseAdminClient = null;
   authCache.clear();
   inFlightAuth.clear();
 }
@@ -154,16 +167,43 @@ function setCachedAuth(
   authCache.set(tokenHash, { user, expiresAt });
 }
 
+function resolveSupabaseUrl(): string {
+  const configured = sanitizeEnvValue(process.env.SUPABASE_URL, "SUPABASE_URL");
+  const candidate = configured || DEFAULT_SUPABASE_URL;
+
+  try {
+    const parsed = new URL(candidate);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      throw new AuthServiceUnavailableError(
+        "Invalid SUPABASE_URL environment variable; expected http:// or https://.",
+      );
+    }
+    return candidate.replace(/\/+$/, "");
+  } catch (error) {
+    if (error instanceof AuthServiceUnavailableError) {
+      throw error;
+    }
+    throw new AuthServiceUnavailableError(
+      "Invalid SUPABASE_URL environment variable; expected a valid URL.",
+    );
+  }
+}
+
 function getSupabaseAdmin(): SupabaseClient {
   if (supabaseAdminClient) {
     return supabaseAdminClient;
   }
 
-  const supabaseUrl = process.env.SUPABASE_URL?.trim() || DEFAULT_SUPABASE_URL;
-  const supabaseSecretKey = process.env.SUPABASE_SECRET_KEY?.trim();
+  const supabaseUrl = resolveSupabaseUrl();
+  const supabaseSecretKey = sanitizeEnvValue(
+    process.env.SUPABASE_SECRET_KEY,
+    "SUPABASE_SECRET_KEY",
+  );
 
   if (!supabaseSecretKey) {
-    throw new Error("Missing SUPABASE_SECRET_KEY environment variable.");
+    throw new AuthServiceUnavailableError(
+      "Missing SUPABASE_SECRET_KEY environment variable.",
+    );
   }
 
   supabaseAdminClient = createClient(supabaseUrl, supabaseSecretKey, {
@@ -174,6 +214,46 @@ function getSupabaseAdmin(): SupabaseClient {
   });
 
   return supabaseAdminClient;
+}
+
+function isSupabaseUpstreamOutage(error: unknown): boolean {
+  if (error instanceof AuthServiceUnavailableError) {
+    return true;
+  }
+  if (!error || typeof error !== "object") {
+    return false;
+  }
+  const record = error as {
+    name?: unknown;
+    status?: unknown;
+    code?: unknown;
+    message?: unknown;
+  };
+  if (record.name === "AuthRetryableFetchError") {
+    return true;
+  }
+  if (typeof record.status === "number" && record.status >= 500) {
+    return true;
+  }
+  const code = typeof record.code === "string" ? record.code.toUpperCase() : "";
+  if (
+    code === "ECONNREFUSED" ||
+    code === "ECONNRESET" ||
+    code === "ETIMEDOUT" ||
+    code === "ENOTFOUND" ||
+    code === "EAI_AGAIN"
+  ) {
+    return true;
+  }
+  const msg =
+    typeof record.message === "string" ? record.message.toLowerCase() : "";
+  return (
+    msg.includes("fetch failed") ||
+    msg.includes("network") ||
+    msg.includes("econnrefused") ||
+    msg.includes("etimedout") ||
+    msg.includes("enotfound")
+  );
 }
 
 function extractBearerToken(headerValue: string | undefined): string | null {
@@ -332,7 +412,22 @@ async function authenticateAndSync(
     const supabase = getSupabaseAdmin();
     const { data, error } = await supabase.auth.getUser(token);
 
-    if (error || !data?.user) {
+    if (error) {
+      if (isSupabaseUpstreamOutage(error)) {
+        return {
+          ok: false,
+          status: 503,
+          error: "Authentication service unavailable",
+        };
+      }
+      return {
+        ok: false,
+        status: 401,
+        error: "Invalid or expired credentials",
+      };
+    }
+
+    if (!data?.user) {
       return {
         ok: false,
         status: 401,
@@ -352,7 +447,15 @@ async function authenticateAndSync(
     supabaseUserId = data.user.id;
     address = extractedAddress;
   } catch (err) {
-    console.error("Auth verification failed:", err);
+    const detail = err instanceof Error ? sanitizeLogMessage(err.message) : err;
+    console.error("Auth verification failed:", detail);
+    if (isSupabaseUpstreamOutage(err)) {
+      return {
+        ok: false,
+        status: 503,
+        error: "Authentication service unavailable",
+      };
+    }
     return {
       ok: false,
       status: 500,
@@ -393,7 +496,15 @@ async function authenticateAndSync(
       freshUserProfile: dbUser,
     };
   } catch (err) {
-    console.error("Database user sync failed:", err);
+    const detail = err instanceof Error ? sanitizeLogMessage(err.message) : err;
+    console.error("Database user sync failed:", detail);
+    if (isDatabaseUnavailableError(err)) {
+      return {
+        ok: false,
+        status: 503,
+        error: "Database service unavailable",
+      };
+    }
     return {
       ok: false,
       status: 500,

@@ -10,7 +10,13 @@ import {
   it,
   mock,
 } from "bun:test";
-import { resetAdminState, setAdminStateFilePath } from "./admin-state";
+import {
+  getAdminAddresses,
+  isValidAdminKey,
+  resetAdminState,
+  setAdminStateFilePath,
+} from "./admin-state";
+import { sanitizeLogMessage } from "./env";
 
 const ORIGINAL_NODE_ENV = process.env.NODE_ENV;
 const DEFAULT_TEST_ADMIN_ADDRESS =
@@ -134,6 +140,8 @@ let dbState: DbState = {
 
 let rawQueries: string[] = [];
 let supabaseGetUserCalls = 0;
+let lastSupabaseCreateClientArgs: [string, string] | null = null;
+let nextDbError: Error | null = null;
 let userFindFirstCalls = 0;
 let userFindUniqueCalls = 0;
 let lastPositionInclude: MarketIncludeOption | undefined;
@@ -225,6 +233,11 @@ const mockPrismaTables = {
       select?: UserSelect;
     }) => {
       userFindFirstCalls += 1;
+      if (nextDbError) {
+        const err = nextDbError;
+        nextDbError = null;
+        throw err;
+      }
       const clauses = where.OR ?? [];
       const user =
         dbState.users.find((u) =>
@@ -547,6 +560,11 @@ const mockPrismaTables = {
       where?: { resolution?: null | { not: null } };
       include?: { _count?: { select?: { orders?: boolean } } };
     } = {}) => {
+      if (nextDbError) {
+        const err = nextDbError;
+        nextDbError = null;
+        throw err;
+      }
       return dbState.markets
         .filter((m) => {
           if (!where || where.resolution === undefined) return true;
@@ -971,24 +989,27 @@ void mock.module("db", () => ({
 }));
 
 void mock.module("@supabase/supabase-js", () => ({
-  createClient: () => ({
-    auth: {
-      getUser: async (token?: string) => {
-        supabaseGetUserCalls += 1;
-        const entry = token ? authState.tokens[token] : undefined;
-        if (entry?.delayMs && entry.delayMs > 0) {
-          await new Promise((resolve) => setTimeout(resolve, entry.delayMs));
-        }
-        if (!entry) {
-          return { data: { user: null }, error: new Error("Invalid token") };
-        }
-        return { data: { user: entry.user }, error: entry.error };
+  createClient: (url: string, key: string) => {
+    lastSupabaseCreateClientArgs = [url, key];
+    return {
+      auth: {
+        getUser: async (token?: string) => {
+          supabaseGetUserCalls += 1;
+          const entry = token ? authState.tokens[token] : undefined;
+          if (entry?.delayMs && entry.delayMs > 0) {
+            await new Promise((resolve) => setTimeout(resolve, entry.delayMs));
+          }
+          if (!entry) {
+            return { data: { user: null }, error: new Error("Invalid token") };
+          }
+          return { data: { user: entry.user }, error: entry.error };
+        },
       },
-    },
-  }),
+    };
+  },
 }));
 
-const { app, default: defaultApp } = await import("./index");
+const { app, default: defaultApp, isCorsOriginAllowed } = await import("./index");
 const { clearMiddlewareCaches } = await import("./middleware");
 
 function createFakeJwt(payload: Record<string, unknown>): string {
@@ -1024,6 +1045,15 @@ describe("Backend API", () => {
   afterAll(async () => {
     resetAdminState({ deleteFile: true });
     process.env.NODE_ENV = ORIGINAL_NODE_ENV;
+    process.env.SUPABASE_SECRET_KEY = "test-secret-key";
+    process.env.DATABASE_URL = "postgresql://user:pass@localhost:5432/test";
+    delete process.env.SUPABASE_URL;
+    delete process.env.CORS_ORIGIN;
+    delete process.env.VERCEL;
+    delete process.env.VERCEL_ENV;
+    delete process.env.VERCEL_URL;
+    delete process.env.VERCEL_BRANCH_URL;
+    delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
     delete process.env.ADMIN_SECRET;
     delete process.env.ALLOW_ADMIN_BOOTSTRAP;
     process.env.ADMIN_ADDRESSES = DEFAULT_TEST_ADMIN_ADDRESS;
@@ -1034,6 +1064,15 @@ describe("Backend API", () => {
 
   beforeEach(() => {
     process.env.NODE_ENV = "test";
+    process.env.SUPABASE_SECRET_KEY = "test-secret-key";
+    process.env.DATABASE_URL = "postgresql://user:pass@localhost:5432/test";
+    delete process.env.SUPABASE_URL;
+    delete process.env.CORS_ORIGIN;
+    delete process.env.VERCEL;
+    delete process.env.VERCEL_ENV;
+    delete process.env.VERCEL_URL;
+    delete process.env.VERCEL_BRANCH_URL;
+    delete process.env.VERCEL_PROJECT_PRODUCTION_URL;
     process.env.ADMIN_ADDRESSES = DEFAULT_TEST_ADMIN_ADDRESS;
     delete process.env.ADMIN_SECRET;
     delete process.env.ALLOW_ADMIN_BOOTSTRAP;
@@ -1044,6 +1083,8 @@ describe("Backend API", () => {
     idCounter = 10;
     rawQueries = [];
     supabaseGetUserCalls = 0;
+    lastSupabaseCreateClientArgs = null;
+    nextDbError = null;
     userFindFirstCalls = 0;
     userFindUniqueCalls = 0;
     lastPositionInclude = undefined;
@@ -3382,5 +3423,198 @@ describe("Backend API", () => {
     const missingApi = await api("/api/not-a-real-route");
     expect(missingApi.status).toBe(404);
     expect(missingApi.json).toEqual({ error: "Route not found" });
+  });
+
+  it("keeps /health and /api/health returning 200 without DB, supports non-secret ?details=1 diagnostics, and maps DB unavailability to 503", async () => {
+    delete process.env.DATABASE_URL;
+    process.env.SUPABASE_SECRET_KEY = '""';
+
+    const healthUnconfigured = await api("/api/health");
+    expect(healthUnconfigured.status).toBe(200);
+    expect(healthUnconfigured.json).toEqual({ status: "ok" });
+
+    const detailsUnconfigured = await api("/api/health?details=1");
+    expect(detailsUnconfigured.status).toBe(200);
+    expect(detailsUnconfigured.json).toEqual({
+      status: "ok",
+      dbConfigured: false,
+      supabaseConfigured: false,
+    });
+
+    process.env.DATABASE_URL =
+      '"postgresql://secretuser:secretpass@db.example.com:5432/prod"';
+    process.env.SUPABASE_SECRET_KEY = '"sb_secret_live_example"';
+
+    const detailsConfigured = await api("/health?details=1");
+    expect(detailsConfigured.status).toBe(200);
+    expect(detailsConfigured.json).toEqual({
+      status: "ok",
+      dbConfigured: true,
+      supabaseConfigured: true,
+    });
+    expect(JSON.stringify(detailsConfigured.json)).not.toContain("secret");
+
+    // Database init / connection errors on GET /api/markets return 503 without crashing or leaking connection details
+    const dbErrors: Error[] = [
+      new Error(
+        "Missing DATABASE_URL (and no fallback POSTGRES_PRISMA_URL, POSTGRES_URL, or NEON_DATABASE_URL found). Expected a postgres:// or postgresql:// connection string.",
+      ),
+      new Error(
+        "Invalid DATABASE_URL: prisma+postgres:// (Prisma Accelerate) connection strings are not supported by @prisma/adapter-pg. Provide a direct postgres:// or postgresql:// connection string.",
+      ),
+      new Error(
+        "Missing or invalid DATABASE_URL. Expected a postgres:// or postgresql:// connection string.",
+      ),
+      Object.assign(new Error("Can't reach database server"), {
+        name: "PrismaClientInitializationError",
+        code: "P1001",
+      }),
+      Object.assign(new Error("connect ECONNREFUSED 127.0.0.1:5432"), {
+        code: "ECONNREFUSED",
+      }),
+      new Error("Connection terminated unexpectedly"),
+    ];
+
+    for (const err of dbErrors) {
+      nextDbError = err;
+      const res = await api("/api/markets");
+      expect(res.status).toBe(503);
+      expect(res.json).toEqual({ error: "Database service unavailable" });
+    }
+
+    // DB unavailability during auth user sync in middleware returns 503
+    nextDbError = Object.assign(new Error("Pool timeout"), { code: "P2024" });
+    const meDbDown = await api("/api/me", { token: "Bearer token-alice" });
+    expect(meDbDown.status).toBe(503);
+    expect(meDbDown.json).toEqual({ error: "Database service unavailable" });
+
+    // Non-connection unexpected error still returns 500 Internal server error
+    nextDbError = new Error("Unexpected query bug");
+    const unexpectedErr = await api("/api/markets");
+    expect(unexpectedErr.status).toBe(500);
+    expect(unexpectedErr.json).toEqual({ error: "Internal server error" });
+
+    expect(
+      sanitizeLogMessage(
+        "Failed connecting to postgresql://admin:supersecret@db.internal:5432/app with Bearer tok_123",
+      ),
+    ).toBe(
+      "Failed connecting to postgresql://***@db.internal:5432/app with Bearer ***",
+    );
+  });
+
+  it("sanitizes quoted or empty SUPABASE_URL, SUPABASE_SECRET_KEY, and ADMIN_* env vars cleanly", async () => {
+    // Empty/quoted SUPABASE_SECRET_KEY fails cleanly with 503 without calling Supabase with literal quotes
+    process.env.SUPABASE_SECRET_KEY = '""';
+    clearMiddlewareCaches();
+    const missingKeyRes = await api("/api/me", { token: "Bearer token-alice" });
+    expect(missingKeyRes.status).toBe(503);
+    expect(missingKeyRes.json).toEqual({
+      error: "Authentication service unavailable",
+    });
+    expect(lastSupabaseCreateClientArgs).toBeNull();
+
+    // Invalid SUPABASE_URL fails cleanly with 503
+    process.env.SUPABASE_SECRET_KEY = "valid-secret";
+    process.env.SUPABASE_URL = "not-a-valid-url";
+    clearMiddlewareCaches();
+    const badUrlRes = await api("/api/me", { token: "Bearer token-alice" });
+    expect(badUrlRes.status).toBe(503);
+    expect(badUrlRes.json).toEqual({
+      error: "Authentication service unavailable",
+    });
+    expect(lastSupabaseCreateClientArgs).toBeNull();
+
+    // Quoted SUPABASE_URL and SUPABASE_SECRET_KEY are unwrapped before createClient()
+    process.env.SUPABASE_URL = ' "https://custom.supabase.co/" ';
+    process.env.SUPABASE_SECRET_KEY = ' "sb_secret_unwrapped" ';
+    clearMiddlewareCaches();
+    const okRes = await api("/api/me", { token: "Bearer token-alice" });
+    expect(okRes.status).toBe(200);
+    expect(lastSupabaseCreateClientArgs).toEqual([
+      "https://custom.supabase.co",
+      "sb_secret_unwrapped",
+    ]);
+
+    // Empty-quoted ADMIN_SECRET must never accept empty admin keys, while quoted ADMIN_ADDRESSES unwraps cleanly
+    process.env.ADMIN_SECRET = '""';
+    process.env.ADMIN_ADDRESSES = '"WalletOne, WalletTwo"';
+    expect(isValidAdminKey("")).toBe(false);
+    expect(isValidAdminKey('""')).toBe(false);
+    expect(Array.from(getAdminAddresses())).toEqual(["WalletOne", "WalletTwo"]);
+  });
+
+  it("enforces CORS_ORIGIN quote stripping, allowlists, and Vercel deployment/same-host CORS rules", async () => {
+    // 1. Empty-quoted CORS_ORIGIN locally behaves like unset (allows localhost)
+    process.env.CORS_ORIGIN = '""';
+    const localPreflight = await fetch(`${baseUrl}/api/me`, {
+      method: "OPTIONS",
+      headers: {
+        Origin: "http://localhost:5173",
+        "Access-Control-Request-Method": "GET",
+      },
+    });
+    expect(localPreflight.status).toBe(204);
+    expect(localPreflight.headers.get("access-control-allow-origin")).toBe(
+      "http://localhost:5173",
+    );
+
+    // 2. Quoted comma-separated CORS_ORIGIN allows listed origins and omits CORS headers for disallowed origins without 500
+    process.env.CORS_ORIGIN =
+      '"https://app.example.com/, https://admin.example.com"';
+    const allowedReq = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: "https://app.example.com" },
+    });
+    expect(allowedReq.status).toBe(200);
+    expect(allowedReq.headers.get("access-control-allow-origin")).toBe(
+      "https://app.example.com",
+    );
+
+    const disallowedReq = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: "https://evil.example.com" },
+    });
+    expect(disallowedReq.status).toBe(200);
+    expect(disallowedReq.headers.get("access-control-allow-origin")).toBeNull();
+
+    // 3. On Vercel with CORS_ORIGIN unset: allows VERCEL_* URLs & same-host origins, rejects arbitrary third-party origins
+    delete process.env.CORS_ORIGIN;
+    process.env.VERCEL = "1";
+    process.env.VERCEL_ENV = "production";
+    process.env.VERCEL_URL = "mody-abc123-team.vercel.app";
+    process.env.VERCEL_BRANCH_URL = "mody-git-main-team.vercel.app";
+    process.env.VERCEL_PROJECT_PRODUCTION_URL = "mody-kkrissshnaa.vercel.app";
+
+    const vercelProdAllowed = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: "https://mody-kkrissshnaa.vercel.app" },
+    });
+    expect(vercelProdAllowed.status).toBe(200);
+    expect(vercelProdAllowed.headers.get("access-control-allow-origin")).toBe(
+      "https://mody-kkrissshnaa.vercel.app",
+    );
+
+    const vercelBranchAllowed = await fetch(`${baseUrl}/api/health`, {
+      headers: { Origin: "https://mody-git-main-team.vercel.app" },
+    });
+    expect(vercelBranchAllowed.status).toBe(200);
+    expect(vercelBranchAllowed.headers.get("access-control-allow-origin")).toBe(
+      "https://mody-git-main-team.vercel.app",
+    );
+
+    // Custom domain hitting Vercel via x-forwarded-host is allowed as same-host
+    expect(
+      isCorsOriginAllowed("https://trade.mody.app", {
+        headers: { "x-forwarded-host": "trade.mody.app:443" },
+      }),
+    ).toBe(true);
+
+    // Unrelated domains and localhost in production are rejected without throwing
+    expect(isCorsOriginAllowed("https://evil.example.com")).toBe(false);
+    expect(isCorsOriginAllowed("https://unrelated.vercel.app")).toBe(false);
+    expect(isCorsOriginAllowed("http://localhost:5173")).toBe(false);
+
+    // Preview deployments still allow localhost dev origins when CORS_ORIGIN is unset
+    process.env.VERCEL_ENV = "preview";
+    expect(isCorsOriginAllowed("http://localhost:5173")).toBe(true);
+    expect(isCorsOriginAllowed("https://evil.example.com")).toBe(false);
   });
 });
