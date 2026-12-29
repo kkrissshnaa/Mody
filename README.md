@@ -1,30 +1,53 @@
-<p align="center">
-    <img src="./apps/frontend/src/assets/mody-logo-bg.png" alt="mody logo" width="150" />
-</p>
-<p align="center">
-mody
+<div align="center">
+  <br />
+  <img src="./apps/frontend/src/assets/mody-logo-bg.png" alt="mody logo" width="210" />
+  <h1><strong>mody</strong></h1>
+  <p>
+    <strong>Minimalist binary prediction market exchange</strong>
+  </p>
+  <p>
+    React · Vite · Express on Bun · PostgreSQL / Prisma · Supabase Solana Web3
+  </p>
+  <p>
+    <a href="#screenshots">Screenshots</a> ·
+    <a href="#core-features">Core Features</a> ·
+    <a href="#workspace-structure">Workspace</a> ·
+    <a href="#setup--commands">Setup</a> ·
+    <a href="#admin-cli">Admin CLI</a> ·
+    <a href="#api-endpoints">API</a>
+  </p>
+  <br />
+</div>
 
-Binary prediction market exchange built with React, Vite, Express on Bun, PostgreSQL/Prisma, and Supabase Solana Web3 authentication.
-</p>
+---
+
 ## Screenshots
 
 ### Markets & Orderbook
 
-![Markets & Orderbook](./docs/screenshots/markets.png)
+<p align="center">
+  <img src="./docs/screenshots/markets.png" alt="Markets & Orderbook" width="100%" />
+</p>
 
 Horizontal market rail with `Hot (Most Relevant)` / `Newer` sorting, live `Yes`/`No` orderbooks, `Buy`/`Sell`/`Split`/`Merge` trade panel, and open orders.
 
 ### User Window
 
-![User Window](./docs/screenshots/user-window.png)
+<p align="center">
+  <img src="./docs/screenshots/user-window.png" alt="User Window" width="100%" />
+</p>
 
 Account view with editable username, 3-column Trading Token / transferable USDT / bonus balance cards, active positions, compact orderbooks, order history, and USDT wallet transfers.
 
 ### Wallet Selector
 
-![Wallet Selector](./docs/screenshots/wallet-picker.png)
+<p align="center">
+  <img src="./docs/screenshots/wallet-picker.png" alt="Wallet Selector" width="760" />
+</p>
 
 Multi-extension Solana wallet picker for selecting a browser provider on connect or withdrawal confirmation.
+
+---
 
 ## Core Features
 
