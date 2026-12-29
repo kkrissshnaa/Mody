@@ -1,7 +1,7 @@
 <div align="center">
   <br />
   <img src="./apps/frontend/src/assets/mody-logo-bg.png" alt="mody logo" width="210" />
-  <h1><strong>mody</strong></h1>
+  <h1><strong>Mody</strong></h1>
   <p>
     <strong>Minimalist binary prediction market exchange</strong>
   </p>
