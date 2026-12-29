@@ -42,8 +42,6 @@ function createPrismaClient(): PrismaClient {
 
 export const prisma = globalForPrisma.__prisma ?? createPrismaClient();
 
-if (process.env.NODE_ENV !== "production") {
-  globalForPrisma.__prisma = prisma;
-}
+globalForPrisma.__prisma = prisma;
 
 export * from "./generated/prisma/client";

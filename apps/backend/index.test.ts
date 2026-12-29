@@ -988,7 +988,7 @@ void mock.module("@supabase/supabase-js", () => ({
   }),
 }));
 
-const { app } = await import("./index");
+const { app, default: defaultApp } = await import("./index");
 const { clearMiddlewareCaches } = await import("./middleware");
 
 function createFakeJwt(payload: Record<string, unknown>): string {
@@ -3347,5 +3347,40 @@ describe("Backend API", () => {
     expect(reloadedStale?.status).toBe("Refunded");
     expect(dbState.users[0]?.tradeTokenBalance).toBe(12000);
     expect(dbState.users[0]?.bonusBalance).toBe(10000);
+  });
+
+  it("mounts all API routes under /api for Vercel Services routing and exports default app", async () => {
+    expect(defaultApp).toBe(app);
+
+    const healthApi = await api("/api/health");
+    expect(healthApi.status).toBe(200);
+    expect(healthApi.json).toEqual({ status: "ok" });
+
+    const marketsApi = await api("/api/markets");
+    expect(marketsApi.status).toBe(200);
+    expect((marketsApi.json.markets as unknown[]).length).toBe(2);
+
+    const orderbookApi = await api("/api/markets/market-open/orderbook");
+    expect(orderbookApi.status).toBe(200);
+    expect(orderbookApi.json.marketId).toBe("market-open");
+
+    const meApi = await api("/api/me", { token: "Bearer token-alice" });
+    expect(meApi.status).toBe(200);
+    expect(meApi.json).toMatchObject({
+      id: "user-alice",
+      tradeTokenBalance: 10000,
+    });
+
+    const patchMeApi = await api("/api/me", {
+      method: "PATCH",
+      token: "Bearer token-alice",
+      body: { username: "vercel_user" },
+    });
+    expect(patchMeApi.status).toBe(200);
+    expect(patchMeApi.json).toMatchObject({ username: "vercel_user" });
+
+    const missingApi = await api("/api/not-a-real-route");
+    expect(missingApi.status).toBe(404);
+    expect(missingApi.json).toEqual({ error: "Route not found" });
   });
 });

@@ -33,7 +33,7 @@ import type {
 } from "../types/market";
 
 export const API_BASE_URL =
-  import.meta.env.VITE_API_URL?.trim() || "http://localhost:3000";
+  import.meta.env.VITE_API_URL?.trim() || "/api";
 
 export const apiClient = axios.create({
   baseURL: API_BASE_URL,
