@@ -177,6 +177,7 @@ function getCorsOriginOption(): boolean | string[] {
 }
 
 export const app = express();
+const apiRouter = express.Router();
 
 app.use(cors({ origin: getCorsOriginOption() }));
 app.use(express.json());
@@ -189,11 +190,11 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   next(err);
 });
 
-app.get("/health", (_req, res) => {
+apiRouter.get("/health", (_req, res) => {
   res.json({ status: "ok" });
 });
 
-app.get("/markets", async (req, res) => {
+apiRouter.get("/markets", async (req, res) => {
   try {
     const statusParam = req.query.status;
     let where: Prisma.MarketWhereInput | undefined;
@@ -227,7 +228,7 @@ app.get("/markets", async (req, res) => {
   }
 });
 
-app.get("/markets/:id", async (req, res) => {
+apiRouter.get("/markets/:id", async (req, res) => {
   try {
     const marketId = parseNonEmptyString(req.params.id, "marketId");
     const market = await prisma.market.findUnique({ where: { id: marketId } });
@@ -240,7 +241,7 @@ app.get("/markets/:id", async (req, res) => {
   }
 });
 
-app.get("/markets/:id/orderbook", async (req, res) => {
+apiRouter.get("/markets/:id/orderbook", async (req, res) => {
   try {
     const marketId = parseNonEmptyString(req.params.id, "marketId");
     const market = await prisma.market.findUnique({ where: { id: marketId } });
@@ -260,7 +261,7 @@ app.get("/markets/:id/orderbook", async (req, res) => {
   }
 });
 
-app.post("/markets", middleware, async (req, res) => {
+apiRouter.post("/markets", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -284,7 +285,7 @@ app.post("/markets", middleware, async (req, res) => {
   }
 });
 
-app.post("/markets/:id/resolve", middleware, async (req, res) => {
+apiRouter.post("/markets/:id/resolve", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -307,7 +308,7 @@ app.post("/markets/:id/resolve", middleware, async (req, res) => {
   }
 });
 
-app.post("/wallet/add", middleware, async (req, res) => {
+apiRouter.post("/wallet/add", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -363,7 +364,7 @@ app.post("/wallet/add", middleware, async (req, res) => {
   }
 });
 
-app.post("/wallet/send", middleware, async (req, res) => {
+apiRouter.post("/wallet/send", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -428,7 +429,7 @@ app.post("/wallet/send", middleware, async (req, res) => {
   }
 });
 
-app.post("/wallet/send/confirm", middleware, async (req, res) => {
+apiRouter.post("/wallet/send/confirm", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -496,7 +497,7 @@ app.post("/wallet/send/confirm", middleware, async (req, res) => {
   }
 });
 
-app.post("/wallet/send/refund", middleware, async (req, res) => {
+apiRouter.post("/wallet/send/refund", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -571,7 +572,7 @@ app.post("/wallet/send/refund", middleware, async (req, res) => {
   }
 });
 
-app.get("/wallet/transfers", middleware, async (req, res) => {
+apiRouter.get("/wallet/transfers", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -603,7 +604,7 @@ app.get("/wallet/transfers", middleware, async (req, res) => {
   }
 });
 
-app.post("/buy", middleware, async (req, res) => {
+apiRouter.post("/buy", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -832,7 +833,7 @@ app.post("/buy", middleware, async (req, res) => {
   }
 });
 
-app.post("/sell", middleware, async (req, res) => {
+apiRouter.post("/sell", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -1020,7 +1021,7 @@ app.post("/sell", middleware, async (req, res) => {
   }
 });
 
-app.post("/split", middleware, async (req, res) => {
+apiRouter.post("/split", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -1093,7 +1094,7 @@ app.post("/split", middleware, async (req, res) => {
   }
 });
 
-app.post("/merge", middleware, async (req, res) => {
+apiRouter.post("/merge", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -1226,7 +1227,7 @@ app.post("/merge", middleware, async (req, res) => {
   }
 });
 
-app.post("/cancel", middleware, async (req, res) => {
+apiRouter.post("/cancel", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -1308,7 +1309,7 @@ app.post("/cancel", middleware, async (req, res) => {
   }
 });
 
-app.post("/redeem", middleware, async (req, res) => {
+apiRouter.post("/redeem", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -1448,10 +1449,10 @@ async function handleGetCurrentUser(
   }
 }
 
-app.get("/me", middleware, (req, res) =>
+apiRouter.get("/me", middleware, (req, res) =>
   handleGetCurrentUser(req, res, "GET /me"),
 );
-app.patch("/me", middleware, async (req, res) => {
+apiRouter.patch("/me", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -1470,11 +1471,11 @@ app.patch("/me", middleware, async (req, res) => {
     handleRouteError(res, error, "PATCH /me");
   }
 });
-app.get("/balance", middleware, (req, res) =>
+apiRouter.get("/balance", middleware, (req, res) =>
   handleGetCurrentUser(req, res, "GET /balance"),
 );
 
-app.get("/position", middleware, async (req, res) => {
+apiRouter.get("/position", middleware, async (req, res) => {
   if (!req.user) {
     res.status(401).json({ error: "Unauthorized" });
     return;
@@ -1556,8 +1557,11 @@ async function handleHistory(req: Request, res: Response) {
   }
 }
 
-app.get("/history", middleware, handleHistory);
-app.post("/history", middleware, handleHistory);
+apiRouter.get("/history", middleware, handleHistory);
+apiRouter.post("/history", middleware, handleHistory);
+
+app.use("/api", apiRouter);
+app.use("/", apiRouter);
 
 app.use((_req, res) => {
   res.status(404).json({ error: "Route not found" });
@@ -1569,7 +1573,9 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   res.status(500).json({ error: "Internal server error" });
 });
 
-if (import.meta.main) {
+export default app;
+
+if (!process.env.VERCEL && import.meta.main) {
   const rawPort = process.env.PORT?.trim();
   const port = rawPort ? Number(rawPort) : 3000;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
