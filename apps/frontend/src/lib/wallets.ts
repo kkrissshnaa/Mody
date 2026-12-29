@@ -1,3 +1,5 @@
+import { getApiErrorMessage } from "./api";
+
 export interface SolanaPublicKeyLike {
   toBase58: () => string;
 }
@@ -46,6 +48,9 @@ export interface DetectedSolanaWallet {
 }
 
 export const WITHDRAW_CONFIRM_TIMEOUT_MS = 60_000;
+export const MISSING_SOLANA_WALLET_ERROR =
+  "No Solana wallet extension found. Install Phantom, Solflare, Backpack, or another Solana wallet browser extension and refresh to connect.";
+const MAX_WALLET_ERROR_LENGTH = 240;
 
 export class WalletConfirmationError extends Error {
   constructor(message: string) {
@@ -629,4 +634,137 @@ export async function confirmWithdrawalWithWallet(
       clearTimeout(timerId);
     }
   }
+}
+
+/**
+ * Extracts a clean HTTP(S) origin (e.g. `https://mody-kkrissshnaa.vercel.app`)
+ * from `currentHref` or `window.location.href`, stripping path, query, and hash
+ * so Supabase Web3 `options.url` matches strict Redirect URL allowlist entries.
+ */
+export function resolveWeb3SignInUrl(currentHref?: string): string | undefined {
+  let rawHref: string | undefined;
+  if (currentHref !== undefined) {
+    if (typeof currentHref !== "string") {
+      return undefined;
+    }
+    rawHref = currentHref;
+  } else if (typeof window !== "undefined") {
+    rawHref = window.location?.href || window.location?.origin;
+  }
+
+  if (!rawHref) {
+    return undefined;
+  }
+
+  const trimmed = rawHref.trim();
+  if (!trimmed) {
+    return undefined;
+  }
+
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return undefined;
+    }
+    if (!parsed.origin || parsed.origin === "null") {
+      return undefined;
+    }
+    return parsed.origin;
+  } catch {
+    return undefined;
+  }
+}
+
+function extractRawWalletErrorMessage(error: unknown): string {
+  if (typeof error === "string") {
+    const trimmed = error.trim();
+    if (trimmed) {
+      return trimmed;
+    }
+  }
+
+  const apiMessage = getApiErrorMessage(error);
+  if (apiMessage !== "Unexpected error occurred") {
+    return apiMessage;
+  }
+
+  if (isRecord(error)) {
+    for (const key of ["message", "error_description", "error"] as const) {
+      const candidate = error[key];
+      if (typeof candidate === "string" && candidate.trim()) {
+        return candidate.trim();
+      }
+    }
+  }
+
+  return apiMessage;
+}
+
+function sanitizeWalletErrorMessage(rawMessage: string): string {
+  const collapsed = rawMessage
+    .replace(/\s+/g, " ")
+    .replace(/\bBearer\s+\S+/gi, "Bearer [redacted]")
+    .replace(/\bsb_secret_[A-Za-z0-9_-]+/g, "[redacted]")
+    .trim();
+
+  if (!collapsed) {
+    return "Unexpected error occurred";
+  }
+
+  if (/^<!doctype\s+html|^<html\b/i.test(collapsed)) {
+    return "Server returned an unexpected HTML error response";
+  }
+
+  if (
+    !collapsed.startsWith("Backend service failed (") &&
+    collapsed.includes("FUNCTION_INVOCATION_FAILED")
+  ) {
+    return "Backend service failed (FUNCTION_INVOCATION_FAILED)";
+  }
+
+  if (collapsed.length > MAX_WALLET_ERROR_LENGTH) {
+    return `${collapsed.slice(0, MAX_WALLET_ERROR_LENGTH - 3)}...`;
+  }
+
+  return collapsed;
+}
+
+/**
+ * Formats wallet sign-in errors for UI display, preserving normal and missing-wallet
+ * errors while turning Supabase's disallowed Web3 URI error into an actionable
+ * configuration message identifying the current origin.
+ */
+export function formatWalletConnectError(
+  error: unknown,
+  origin?: string,
+): string {
+  const rawMessage = extractRawWalletErrorMessage(error);
+  const lowerMessage = rawMessage.toLowerCase();
+
+  if (
+    lowerMessage.includes("no compatible solana wallet") ||
+    lowerMessage.includes("window.solana")
+  ) {
+    return MISSING_SOLANA_WALLET_ERROR;
+  }
+
+  if (
+    lowerMessage.includes("using uri which is not allowed") ||
+    lowerMessage.includes("signed for another app")
+  ) {
+    const safeOrigin =
+      origin !== undefined
+        ? resolveWeb3SignInUrl(origin)
+        : resolveWeb3SignInUrl();
+    if (safeOrigin) {
+      const displayOrigin =
+        safeOrigin.length > 120
+          ? `${safeOrigin.slice(0, 117)}...`
+          : safeOrigin;
+      return `Wallet sign-in rejected: origin ${displayOrigin} is not allowed. Add ${displayOrigin} (or ${displayOrigin}/**) to Supabase Authentication -> URL Configuration (Redirect URLs / Site URL) and try again.`;
+    }
+    return "Wallet sign-in rejected: this site origin is not allowed. Add your site origin to Supabase Authentication -> URL Configuration (Redirect URLs / Site URL) and try again.";
+  }
+
+  return sanitizeWalletErrorMessage(rawMessage);
 }

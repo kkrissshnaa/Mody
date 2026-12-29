@@ -17,6 +17,14 @@ import {
 } from "db";
 import { extractAdminKey, isRequestAdmin } from "./admin-state";
 import {
+  isDatabaseConfigured,
+  isDatabaseUnavailableError,
+  isSupabaseConfigured,
+  parseEnvList,
+  sanitizeEnvValue,
+  sanitizeLogMessage,
+} from "./env";
+import {
   addShares,
   createPredictionMarket,
   creditLockedUser,
@@ -124,7 +132,16 @@ function handleRouteError(res: Response, error: unknown, label: string): void {
     res.status(400).json({ error: error.message });
     return;
   }
-  console.error(`Error in ${label}:`, error);
+  if (isDatabaseUnavailableError(error)) {
+    const detail =
+      error instanceof Error ? sanitizeLogMessage(error.message) : error;
+    console.error(`Database unavailable in ${label}:`, detail);
+    res.status(503).json({ error: "Database service unavailable" });
+    return;
+  }
+  const detail =
+    error instanceof Error ? sanitizeLogMessage(error.message) : error;
+  console.error(`Error in ${label}:`, detail);
   res.status(500).json({ error: "Internal server error" });
 }
 
@@ -163,23 +180,151 @@ function resolveOrderStatus(filledQty: number, remainingQty: number): OrderStatu
   return OrderStatus.Open;
 }
 
-function getCorsOriginOption(): boolean | string[] {
-  const raw = process.env.CORS_ORIGIN?.trim();
-  if (!raw || raw === "*") return true;
-  const origins = raw
-    .split(",")
-    .map((origin) => origin.trim().replace(/\/+$/, ""))
-    .filter(Boolean);
-  if (origins.length === 0 || origins.includes("*")) {
+function normalizeOriginValue(value: string): string | null {
+  const cleaned = value.trim().replace(/\/+$/, "");
+  if (!cleaned) {
+    return null;
+  }
+  if (cleaned === "*") {
+    return "*";
+  }
+  try {
+    const parsed = new URL(cleaned);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") {
+      return null;
+    }
+    return parsed.origin.toLowerCase();
+  } catch {
+    return null;
+  }
+}
+
+function extractHostValue(raw: string | string[] | undefined): string {
+  const first = Array.isArray(raw) ? raw[0] : raw;
+  if (typeof first !== "string") {
+    return "";
+  }
+  const segment = first.split(",")[0] ?? "";
+  const cleaned = sanitizeEnvValue(segment)
+    .replace(/^https?:\/\//i, "")
+    .replace(/\/.*$/, "")
+    .toLowerCase();
+  if (!cleaned) {
+    return "";
+  }
+  try {
+    return new URL(`https://${cleaned}`).host.toLowerCase();
+  } catch {
+    return cleaned;
+  }
+}
+
+function isLoopbackHostname(hostname: string): boolean {
+  const normalized = hostname.toLowerCase();
+  return (
+    normalized === "localhost" ||
+    normalized === "127.0.0.1" ||
+    normalized === "[::1]" ||
+    normalized === "::1" ||
+    normalized.endsWith(".localhost")
+  );
+}
+
+/** Evaluates whether a request Origin is permitted under CORS_ORIGIN and Vercel deployment defaults. */
+export function isCorsOriginAllowed(
+  origin: string | undefined,
+  req?: Pick<Request, "headers">,
+): boolean {
+  const configured = parseEnvList(process.env.CORS_ORIGIN, "CORS_ORIGIN")
+    .map(normalizeOriginValue)
+    .filter((value): value is string => value !== null);
+
+  if (configured.length > 0) {
+    if (configured.includes("*")) {
+      return true;
+    }
+    if (!origin) {
+      return true;
+    }
+    const normalizedRequestOrigin = normalizeOriginValue(origin);
+    return (
+      normalizedRequestOrigin !== null &&
+      configured.includes(normalizedRequestOrigin)
+    );
+  }
+
+  if (!origin) {
     return true;
   }
-  return origins;
+
+  const isVercel = Boolean(
+    sanitizeEnvValue(process.env.VERCEL) ||
+      sanitizeEnvValue(process.env.VERCEL_ENV),
+  );
+  if (!isVercel) {
+    return true;
+  }
+
+  let parsedOrigin: URL;
+  try {
+    parsedOrigin = new URL(origin);
+  } catch {
+    return false;
+  }
+
+  if (parsedOrigin.protocol !== "http:" && parsedOrigin.protocol !== "https:") {
+    return false;
+  }
+
+  const originHost = parsedOrigin.host.toLowerCase();
+  const forwardedProto = extractHostValue(req?.headers["x-forwarded-proto"]);
+  const forwardedHost = extractHostValue(req?.headers["x-forwarded-host"]);
+  const requestHost = extractHostValue(req?.headers.host);
+
+  const sameHost =
+    (forwardedHost !== "" && originHost === forwardedHost) ||
+    (requestHost !== "" && originHost === requestHost);
+  if (
+    sameHost &&
+    (parsedOrigin.protocol === "https:" ||
+      (forwardedProto !== "" && parsedOrigin.protocol === `${forwardedProto}:`))
+  ) {
+    return true;
+  }
+
+  const vercelHosts = new Set(
+    [
+      extractHostValue(process.env.VERCEL_URL),
+      extractHostValue(process.env.VERCEL_BRANCH_URL),
+      extractHostValue(process.env.VERCEL_PROJECT_PRODUCTION_URL),
+    ].filter(Boolean),
+  );
+  if (parsedOrigin.protocol === "https:" && vercelHosts.has(originHost)) {
+    return true;
+  }
+
+  const vercelEnv = sanitizeEnvValue(process.env.VERCEL_ENV).toLowerCase();
+  if (
+    vercelEnv !== "production" &&
+    process.env.NODE_ENV !== "production" &&
+    isLoopbackHostname(parsedOrigin.hostname)
+  ) {
+    return true;
+  }
+
+  return false;
 }
 
 export const app = express();
 const apiRouter = express.Router();
 
-app.use(cors({ origin: getCorsOriginOption() }));
+app.use(
+  cors((req, callback) => {
+    const origin =
+      typeof req.headers.origin === "string" ? req.headers.origin : undefined;
+    callback(null, { origin: isCorsOriginAllowed(origin, req) });
+  }),
+);
 app.use(express.json());
 
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
@@ -190,8 +335,19 @@ app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   next(err);
 });
 
-apiRouter.get("/health", (_req, res) => {
-  res.json({ status: "ok" });
+apiRouter.get("/health", (req, res) => {
+  const includeDetails =
+    req.query.details === "1" || req.query.details === "true";
+  if (!includeDetails) {
+    res.json({ status: "ok" });
+    return;
+  }
+
+  res.json({
+    status: "ok",
+    dbConfigured: isDatabaseConfigured(),
+    supabaseConfigured: isSupabaseConfigured(),
+  });
 });
 
 apiRouter.get("/markets", async (req, res) => {
@@ -1569,14 +1725,27 @@ app.use((_req, res) => {
 
 app.use((err: unknown, _req: Request, res: Response, next: NextFunction) => {
   void next;
-  console.error("Unhandled Express error:", err);
+  if (isDatabaseUnavailableError(err)) {
+    const detail =
+      err instanceof Error ? sanitizeLogMessage(err.message) : err;
+    console.error("Unhandled database error:", detail);
+    res.status(503).json({ error: "Database service unavailable" });
+    return;
+  }
+  const detail = err instanceof Error ? sanitizeLogMessage(err.message) : err;
+  console.error("Unhandled Express error:", detail);
   res.status(500).json({ error: "Internal server error" });
 });
 
 export default app;
 
-if (!process.env.VERCEL && import.meta.main) {
-  const rawPort = process.env.PORT?.trim();
+const isVercelRuntime = Boolean(
+  sanitizeEnvValue(process.env.VERCEL) ||
+    sanitizeEnvValue(process.env.VERCEL_ENV),
+);
+
+if (!isVercelRuntime && import.meta.main) {
+  const rawPort = sanitizeEnvValue(process.env.PORT, "PORT");
   const port = rawPort ? Number(rawPort) : 3000;
   if (!Number.isInteger(port) || port < 1 || port > 65535) {
     throw new Error(`Invalid PORT value: ${rawPort}`);

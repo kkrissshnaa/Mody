@@ -45,6 +45,9 @@ import {
   type DetectedSolanaWallet,
   discoverSolanaWallets,
   findMatchingWallet,
+  formatWalletConnectError,
+  MISSING_SOLANA_WALLET_ERROR,
+  resolveWeb3SignInUrl,
   subscribeWalletStandardWallets,
   WalletConfirmationError,
 } from "./lib/wallets";
@@ -350,6 +353,14 @@ function App() {
               list.find((m) => m.resolution === null)?.id ?? list[0]?.id ?? ""
             );
           });
+        } else if (
+          healthRes.status === "fulfilled" &&
+          healthRes.value.status === "ok"
+        ) {
+          setFeedback({
+            kind: "error",
+            text: getApiErrorMessage(marketsRes.reason),
+          });
         }
       } finally {
         if (active) {
@@ -485,6 +496,7 @@ function App() {
     selectedWallet: DetectedSolanaWallet,
   ) => {
     const provider = selectedWallet.provider;
+    const signInUrl = resolveWeb3SignInUrl();
     setConnecting(true);
     try {
       if (
@@ -509,26 +521,24 @@ function App() {
         chain: "solana" as const,
         statement: "Sign in to mody",
         wallet: provider as unknown as Web3SolanaWallet,
+        options: signInUrl ? { url: signInUrl } : undefined,
       };
 
       const { error } = await supabase.auth.signInWithWeb3(credentials);
       if (error) {
-        setFeedback({ kind: "error", text: error.message });
+        setFeedback({
+          kind: "error",
+          text: formatWalletConnectError(error, signInUrl),
+        });
         return;
       }
 
       setSelectedWalletId(selectedWallet.id);
       writeStoredWalletId(selectedWallet.id);
     } catch (err) {
-      const msg = getApiErrorMessage(err);
-      const isMissingWallet =
-        msg.includes("No compatible Solana wallet") ||
-        msg.includes("window.solana");
       setFeedback({
         kind: "error",
-        text: isMissingWallet
-          ? "No Solana wallet extension found. Install Phantom, Solflare, Backpack, or another Solana wallet browser extension and refresh to connect."
-          : msg,
+        text: formatWalletConnectError(err, signInUrl),
       });
     } finally {
       setConnecting(false);
@@ -584,7 +594,7 @@ function App() {
     if (detectedWallets.length === 0) {
       setFeedback({
         kind: "error",
-        text: "No Solana wallet extension found. Install Phantom, Solflare, Backpack, or another Solana wallet browser extension and refresh to connect.",
+        text: MISSING_SOLANA_WALLET_ERROR,
       });
       return;
     }
@@ -630,6 +640,7 @@ function App() {
         await refreshOrderbook(selectedMarketId);
       }
       setApiOnline(true);
+      setFeedback((prev) => (prev?.kind === "error" ? null : prev));
     } catch (err) {
       setFeedback({ kind: "error", text: getApiErrorMessage(err) });
     } finally {

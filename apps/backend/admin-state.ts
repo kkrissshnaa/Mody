@@ -1,11 +1,15 @@
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
+import { fileURLToPath } from "node:url";
+import { parseEnvList, sanitizeEnvValue } from "./env";
 
-const DEFAULT_ADMIN_STATE_PATH = path.resolve(
-  import.meta.dirname,
-  ".admin-state.json",
-);
+const CURRENT_DIR =
+  typeof import.meta.dirname === "string"
+    ? import.meta.dirname
+    : path.dirname(fileURLToPath(import.meta.url));
+
+const DEFAULT_ADMIN_STATE_PATH = path.resolve(CURRENT_DIR, ".admin-state.json");
 
 interface PersistedAdminState {
   claimedAdmins: string[];
@@ -102,9 +106,9 @@ function persistAdminState(): void {
 
 /** Parses comma-separated wallet addresses from ADMIN_ADDRESSES. */
 export function getEnvAdminAddresses(): Set<string> {
-  const raw = process.env.ADMIN_ADDRESSES;
-  if (!raw) return new Set();
-  return normalizeAddresses(raw.split(","));
+  return new Set(
+    parseEnvList(process.env.ADMIN_ADDRESSES, "ADMIN_ADDRESSES"),
+  );
 }
 
 /** Returns all configured and persisted runtime admin wallet addresses. */
@@ -118,7 +122,7 @@ export function getAdminAddresses(): Set<string> {
 }
 
 function getAdminSecret(): string {
-  return process.env.ADMIN_SECRET?.trim() ?? "";
+  return sanitizeEnvValue(process.env.ADMIN_SECRET, "ADMIN_SECRET");
 }
 
 /** Returns whether ADMIN_SECRET is configured. */
@@ -150,7 +154,10 @@ export function isValidAdminKey(providedKey: string | undefined): boolean {
 
 /** Determines whether initial unkeyed admin bootstrap claiming is allowed. */
 export function isBootstrapEnabled(): boolean {
-  const override = process.env.ALLOW_ADMIN_BOOTSTRAP?.trim().toLowerCase();
+  const override = sanitizeEnvValue(
+    process.env.ALLOW_ADMIN_BOOTSTRAP,
+    "ALLOW_ADMIN_BOOTSTRAP",
+  ).toLowerCase();
   if (override === "true" || override === "1") {
     return true;
   }

@@ -77,15 +77,23 @@ bun install
 
 ### 2. Configure environment variables
 
-Copy each `.env.example` to `.env` in its package directory:
+Copy each `.env.example` to `.env` in its package directory (`apps/frontend/.env` is optional since Supabase defaults are built in and `/api` is proxied automatically):
 
-| File                 | Variables                                                                                                                                                 |
-| -------------------- | --------------------------------------------------------------------------------------------------------------------------------------------------------- |
-| `packages/db/.env`   | `DATABASE_URL`                                                                                                                                            |
-| `apps/backend/.env`  | `PORT` (default `3000`), `CORS_ORIGIN`, `ADMIN_ADDRESSES`, `ADMIN_SECRET`, `ALLOW_ADMIN_BOOTSTRAP`, `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY` |
-| `apps/frontend/.env` | `VITE_API_URL`, `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`                                                                                      |
+| File                 | Variables                                                                                                                                 |
+| -------------------- | ----------------------------------------------------------------------------------------------------------------------------------------- |
+| `packages/db/.env`   | `DATABASE_URL`                                                                                                                            |
+| `apps/backend/.env`  | `PORT` (default `3000`), `DATABASE_URL`, `SUPABASE_URL`, `SUPABASE_SECRET_KEY`; optional `CORS_ORIGIN`, `ADMIN_ADDRESSES`, `ADMIN_SECRET` |
+| `apps/frontend/.env` | Optional overrides: `VITE_SUPABASE_URL`, `VITE_SUPABASE_PUBLISHABLE_KEY`                                                                  |
 
-### 3. Prepare database & seed markets
+### 3. Configure Supabase Auth URLs
+
+Solana Web3 wallet sign-in validates the SIWS message `URI` against **Site URL** and **Redirect URLs** under **Supabase Dashboard -> Authentication -> URL Configuration** (missing origins cause `"Signed Solana message is using URI which is not allowed on this server"`). Add every frontend origin that initiates wallet sign-in:
+
+- **Local dev**: `http://localhost:5173/**` (or `http://localhost:5173`)
+- **Vercel production**: `https://<your-production-domain>.vercel.app/**`
+- **Vercel preview deployments (optional)**: `https://*-<team>.vercel.app/**` or `https://*.vercel.app/**` if preview URLs need wallet sign-in
+
+### 4. Prepare database & seed markets
 
 ```sh
 bun run --filter db db:generate   # Generate Prisma client
@@ -93,7 +101,7 @@ bun run --filter db db:deploy     # Apply SQL migrations via pg (packages/db/mig
 bun run admin seed                # Seed 6 open sample prediction markets (idempotent)
 ```
 
-### 4. Run, check, build, and test
+### 5. Run, check, build, and test
 
 ```sh
 bun run dev                       # Run frontend and backend in watch mode via Turborepo

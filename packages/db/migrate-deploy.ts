@@ -1,9 +1,8 @@
-import "dotenv/config";
 import crypto from "node:crypto";
 import fs from "node:fs";
 import path from "node:path";
-import dotenv from "dotenv";
 import { Client } from "pg";
+import { resolveDatabaseUrl } from "./index.ts";
 
 export interface LocalMigration {
   name: string;
@@ -54,31 +53,22 @@ CREATE TABLE IF NOT EXISTS "_prisma_migrations" (
 );
 `;
 
-function isValidPostgresUrl(value: string | undefined): value is string {
-  if (!value) return false;
-  const trimmed = value.trim();
-  return /^postgres(?:ql)?:\/\//i.test(trimmed);
-}
-
-function resolveDatabaseUrl(): string {
-  if (!isValidPostgresUrl(process.env.DATABASE_URL)) {
-    const dbEnvPath = path.resolve(import.meta.dirname, ".env");
-    dotenv.config({ path: dbEnvPath, override: true });
+function resolveMigrationConnectionString(explicitConnectionString?: string): string {
+  if (explicitConnectionString !== undefined) {
+    return resolveDatabaseUrl({
+      env: { DATABASE_URL: explicitConnectionString },
+      loadDotenv: false,
+    });
   }
-
-  const connectionString = process.env.DATABASE_URL?.trim();
-  if (!isValidPostgresUrl(connectionString)) {
-    throw new Error(
-      "Missing or invalid DATABASE_URL. Expected a postgres:// or postgresql:// connection string.",
-    );
-  }
-
-  return connectionString;
+  return resolveDatabaseUrl();
 }
 
 function sanitizeErrorMessage(error: unknown): string {
   const raw = error instanceof Error ? error.message : "Unknown error";
-  return raw.replace(/postgres(?:ql)?:\/\/\S+/gi, "[REDACTED_DATABASE_URL]");
+  return raw.replace(
+    /(?:prisma\+)?postgres(?:ql)?:\/\/\S+/gi,
+    "[REDACTED_DATABASE_URL]",
+  );
 }
 
 /** Reads and sorts local timestamped Prisma migration directories ascending. */
@@ -134,7 +124,9 @@ export async function deployPendingMigrations(
   const client: MigrationDbClient =
     options.client ??
     new Client({
-      connectionString: options.connectionString ?? resolveDatabaseUrl(),
+      connectionString: resolveMigrationConnectionString(
+        options.connectionString,
+      ),
       connectionTimeoutMillis: 10_000,
     });
 
