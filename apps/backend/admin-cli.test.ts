@@ -91,6 +91,14 @@ function createMockCliDb(initial?: Partial<MockCliState>) {
             (where.id !== undefined && u.id === where.id) ||
             (where.address !== undefined && u.address === where.address),
         ) ?? null,
+      findMany: async ({
+        where,
+      }: {
+        where?: { id?: { in: string[] } };
+      } = {}) => {
+        const ids = where?.id?.in;
+        return state.users.filter((u) => !ids || ids.includes(u.id));
+      },
       create: async ({
         data,
       }: {
@@ -299,7 +307,9 @@ function createMockCliDb(initial?: Partial<MockCliState>) {
     ...tables,
     $transaction: async <T>(
       fn: (tx: typeof tables) => Promise<T>,
+      _options?: { maxWait?: number; timeout?: number },
     ): Promise<T> => {
+      void _options;
       const snapshot = cloneState(state);
       try {
         return await fn(tables);

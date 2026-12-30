@@ -1047,6 +1047,12 @@ button:disabled {
   border-color: var(--border);
 }
 
+.pm-badge--locked {
+  background-color: var(--warn-bg);
+  color: var(--warn);
+  border-color: var(--warn-border);
+}
+
 .pm-alert {
   display: flex;
   align-items: center;
@@ -1083,6 +1089,13 @@ button:disabled {
   background-color: var(--warn-bg);
   border-color: var(--warn-border);
   color: var(--warn);
+}
+
+.pm-alert--lock {
+  background-color: var(--warn-bg);
+  border-color: var(--warn-border);
+  color: var(--warn);
+  font-weight: 500;
 }
 
 .pm-alert--stack {
@@ -1599,6 +1612,10 @@ button:disabled {
   flex-direction: column;
 }
 
+.pm-orderbook--locked {
+  border-color: var(--warn-border);
+}
+
 .pm-ob-header {
   display: flex;
   align-items: center;
@@ -1755,6 +1772,10 @@ button.pm-ob-row:active:not(:disabled) {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-xs);
   overflow: hidden;
+}
+
+.pm-ticket--locked {
+  border-color: var(--warn-border);
 }
 
 .pm-tabs {

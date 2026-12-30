@@ -3,11 +3,18 @@ import os from "node:os";
 import path from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "bun:test";
 import {
+  createPgPoolConfig,
+  DEFAULT_TRANSACTION_OPTIONS,
   getPrismaClient,
   prisma,
   resolveDatabaseUrl,
   sanitizeDatabaseEnvValue,
 } from "./index.ts";
+import {
+  deployPendingMigrations,
+  readLocalMigrations,
+  type MigrationDbClient,
+} from "./migrate-deploy.ts";
 
 const ENV_KEYS = [
   "DATABASE_URL",
@@ -15,6 +22,7 @@ const ENV_KEYS = [
   "POSTGRES_URL",
   "NEON_DATABASE_URL",
   "VERCEL",
+  "VERCEL_ENV",
   "NODE_ENV",
 ] as const;
 
@@ -281,5 +289,118 @@ describe("packages/db env sanitization and lazy initialization", () => {
     const secondClient = getPrismaClient();
     expect(secondClient).not.toBe(firstClient);
     expect(globalForPrisma.__prisma).toBe(secondClient);
+  });
+
+  it("configures serverless vs local pool settings and Prisma transaction options safely", () => {
+    expect(DEFAULT_TRANSACTION_OPTIONS).toEqual({
+      maxWait: 10_000,
+      timeout: 15_000,
+    });
+
+    const url = "postgresql://user:pass@pooler.example.com:6543/app";
+
+    const localConfig = createPgPoolConfig(url, false);
+    expect(localConfig).toEqual({
+      connectionString: url,
+      max: 10,
+      idleTimeoutMillis: 30_000,
+      connectionTimeoutMillis: 10_000,
+      allowExitOnIdle: true,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
+      maxLifetimeSeconds: 1_800,
+    });
+    expect(localConfig.statement_timeout).toBeUndefined();
+    expect(localConfig.lock_timeout).toBeUndefined();
+
+    const serverlessConfig = createPgPoolConfig(url, true);
+    expect(serverlessConfig).toEqual({
+      connectionString: url,
+      max: 3,
+      idleTimeoutMillis: 10_000,
+      connectionTimeoutMillis: 10_000,
+      allowExitOnIdle: true,
+      keepAlive: true,
+      keepAliveInitialDelayMillis: 10_000,
+      maxLifetimeSeconds: 300,
+    });
+
+    process.env.VERCEL = "1";
+    expect(createPgPoolConfig(url).max).toBe(3);
+
+    delete process.env.VERCEL;
+    process.env.VERCEL_ENV = "production";
+    expect(createPgPoolConfig(url).max).toBe(3);
+
+    delete process.env.VERCEL_ENV;
+    expect(createPgPoolConfig(url).max).toBe(10);
+  });
+});
+
+describe("packages/db hot query index migration", () => {
+  it("discovers the new index-only migration cleanly and executes dry-run deployPendingMigrations", async () => {
+    const migrations = readLocalMigrations();
+    const indexMigrationName = "20261230163236_add_hot_query_indexes";
+    const priorNames = migrations
+      .filter((m) => m.name !== indexMigrationName)
+      .map((m) => m.name);
+
+    expect(migrations.at(-1)?.name).toBe(indexMigrationName);
+    const indexMigration = migrations.at(-1)!;
+    expect(indexMigration.sql).toContain(
+      'CREATE INDEX IF NOT EXISTS "Market_createdAt_idx" ON "Market"("createdAt")',
+    );
+    expect(indexMigration.sql).toContain(
+      'CREATE INDEX IF NOT EXISTS "Market_resolution_createdAt_idx" ON "Market"("resolution", "createdAt")',
+    );
+    expect(indexMigration.sql).toContain(
+      'CREATE INDEX IF NOT EXISTS "Position_userId_qty_idx" ON "Position"("userId", "qty")',
+    );
+    expect(indexMigration.sql).toContain(
+      'CREATE INDEX IF NOT EXISTS "OrderHistory_userId_status_createdAt_idx" ON "OrderHistory"("userId", "status", "createdAt")',
+    );
+    expect(indexMigration.sql).toContain(
+      'CREATE INDEX IF NOT EXISTS "OrderHistory_userId_marketId_status_idx" ON "OrderHistory"("userId", "marketId", "status")',
+    );
+    expect(indexMigration.sql).not.toMatch(/\b(ALTER|DROP|CONCURRENTLY)\b/i);
+
+    const queries: Array<{ sql: string; values?: unknown[] }> = [];
+    const logs: string[] = [];
+    const mockClient: MigrationDbClient = {
+      query: async (sql, values) => {
+        queries.push({ sql, values });
+        if (sql.includes('FROM "_prisma_migrations"')) {
+          return {
+            rows: priorNames.map((name) => ({ migration_name: name })),
+          };
+        }
+        return { rows: [] };
+      },
+    };
+
+    const result = await deployPendingMigrations({
+      client: mockClient,
+      logger: {
+        log: (msg: string) => logs.push(msg),
+        error: (msg: string) => logs.push(msg),
+      },
+    });
+
+    expect(result).toEqual({
+      totalLocal: migrations.length,
+      alreadyApplied: priorNames,
+      applied: [indexMigrationName],
+    });
+    expect(queries.some((q) => q.sql === "BEGIN")).toBe(true);
+    expect(queries.some((q) => q.sql === indexMigration.sql)).toBe(true);
+    expect(
+      queries.some(
+        (q) =>
+          q.sql.includes('INSERT INTO "_prisma_migrations"') &&
+          q.values?.[2] === indexMigrationName,
+      ),
+    ).toBe(true);
+    expect(queries.some((q) => q.sql === "COMMIT")).toBe(true);
+    expect(logs.some((line) => line.includes(indexMigrationName))).toBe(true);
   });
 });

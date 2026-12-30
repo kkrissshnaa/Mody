@@ -153,35 +153,122 @@ export function parseOrderbook(raw: unknown): SideOrderbook {
   };
 }
 
-function aggregateLevels(entries: OrderBookEntry[]): OrderbookLevelSummary[] {
-  const levels = new Map<number, OrderbookLevelSummary>();
-  for (const entry of entries) {
-    const existing = levels.get(entry.price);
+function summarizeEntries(
+  rawEntries: unknown,
+  descending: boolean,
+): { levels: OrderbookLevelSummary[]; bestPrice: number | null } {
+  if (!Array.isArray(rawEntries) || rawEntries.length === 0) {
+    return { levels: [], bestPrice: null };
+  }
+
+  const levelMap = new Map<number, OrderbookLevelSummary>();
+  let bestPrice: number | null = null;
+
+  for (let i = 0; i < rawEntries.length; i += 1) {
+    const entry = rawEntries[i];
+    if (!isValidEntry(entry)) {
+      continue;
+    }
+
+    const price = entry.price;
+    if (
+      bestPrice === null ||
+      (descending ? price > bestPrice : price < bestPrice)
+    ) {
+      bestPrice = price;
+    }
+
+    const existing = levelMap.get(price);
     if (existing) {
       existing.qty += entry.qty;
       existing.orderCount += 1;
     } else {
-      levels.set(entry.price, {
-        price: entry.price,
+      levelMap.set(price, {
+        price,
         qty: entry.qty,
         orderCount: 1,
       });
     }
   }
-  return Array.from(levels.values());
+
+  if (levelMap.size === 0) {
+    return { levels: [], bestPrice: null };
+  }
+
+  const levels = Array.from(levelMap.values());
+  if (levels.length > 1) {
+    levels.sort((a, b) => (descending ? b.price - a.price : a.price - b.price));
+  }
+
+  return { levels, bestPrice };
 }
 
-/** Aggregates public depth levels without exposing internal user IDs. */
+/** Aggregates public depth levels in a single pass without cloning or sorting every order. */
 export function summarizeOrderbook(raw: unknown): OrderbookSummary {
-  const book = parseOrderbook(raw);
-  const bids = aggregateLevels(book.bids);
-  const asks = aggregateLevels(book.asks);
+  if (!raw || typeof raw !== "object") {
+    return { bids: [], asks: [], bestBid: null, bestAsk: null };
+  }
+
+  const obj = raw as Record<string, unknown>;
+  const bidsSummary = summarizeEntries(obj.bids, true);
+  const asksSummary = summarizeEntries(obj.asks, false);
+
   return {
-    bids,
-    asks,
-    bestBid: bids[0]?.price ?? null,
-    bestAsk: asks[0]?.price ?? null,
+    bids: bidsSummary.levels,
+    asks: asksSummary.levels,
+    bestBid: bidsSummary.bestPrice,
+    bestAsk: asksSummary.bestPrice,
   };
+}
+
+/** Verifies in-memory that an order match updated resting and filled entries consistently before persistence. */
+export function assertOrderbookMatchApplied(params: {
+  side: "bid" | "ask";
+  orderId: string;
+  nextBook: SideOrderbook;
+  fills: MatchFill[];
+  remainingQty: number;
+}): void {
+  const restingList =
+    params.side === "bid" ? params.nextBook.bids : params.nextBook.asks;
+  const counterList =
+    params.side === "bid" ? params.nextBook.asks : params.nextBook.bids;
+
+  const restingEntry = restingList.find((entry) => entry.id === params.orderId);
+  if (params.remainingQty > 0) {
+    if (!restingEntry || restingEntry.qty !== params.remainingQty) {
+      throw new Error("Orderbook invariant failed: missing resting order");
+    }
+  } else if (restingEntry) {
+    throw new Error("Orderbook invariant failed: unexpected resting order");
+  }
+
+  if (params.fills.length === 0) {
+    return;
+  }
+
+  const counterById = new Map<string, OrderBookEntry>();
+  for (const entry of counterList) {
+    counterById.set(entry.id, entry);
+  }
+
+  for (const fill of params.fills) {
+    const remainingMaker = counterById.get(fill.makerOrderId);
+    if (fill.makerRemainingQty === 0) {
+      if (remainingMaker) {
+        throw new Error(
+          "Orderbook invariant failed: filled maker order still resting",
+        );
+      }
+    } else if (
+      !remainingMaker ||
+      remainingMaker.qty !== fill.makerRemainingQty
+    ) {
+      throw new Error(
+        "Orderbook invariant failed: partial maker quantity mismatch",
+      );
+    }
+  }
 }
 
 /** Matches an incoming limit buy against resting asks using price-time priority. */

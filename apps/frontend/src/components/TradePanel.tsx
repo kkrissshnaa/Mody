@@ -1,4 +1,4 @@
-import { useState } from "react";
+import { memo, useMemo, useState } from "react";
 import {
   COLLATERAL_PER_SHARE_PAIR,
   calcMaxPayout,
@@ -32,6 +32,8 @@ interface TradePanelProps {
   withdrawableBalance: number | null;
   bonusBalance: number | null;
   isConnected: boolean;
+  isOrderbookLocked?: boolean;
+  orderbookLockReason?: string | null;
   tab: TradeTab;
   side: PositionType;
   amountInput: string;
@@ -62,7 +64,7 @@ const TRADE_TABS: ReadonlyArray<{ id: TradeTab; label: string }> = [
   { id: "merge", label: "Merge" },
 ];
 
-export function TradePanel({
+export const TradePanel = memo(function TradePanel({
   market,
   orderbook,
   positions,
@@ -71,6 +73,8 @@ export function TradePanel({
   withdrawableBalance,
   bonusBalance,
   isConnected,
+  isOrderbookLocked = false,
+  orderbookLockReason = null,
   tab,
   side,
   amountInput,
@@ -88,10 +92,39 @@ export function TradePanel({
   onConnect,
 }: TradePanelProps) {
   const [validationError, setValidationError] = useState<string | null>(null);
-  const [submitting, setSubmitting] = useState(false);
+  const [submittingMarketId, setSubmittingMarketId] = useState<string | null>(
+    null,
+  );
   const [cancellingOrderId, setCancellingOrderId] = useState<string | null>(
     null,
   );
+
+  const marketId = market?.id ?? "";
+
+  const { yesShares, noShares } = useMemo(() => {
+    if (!marketId) {
+      return { yesShares: 0, noShares: 0 };
+    }
+    let yes = 0;
+    let no = 0;
+    for (const pos of positions) {
+      if (pos.marketId !== marketId) continue;
+      if (pos.type === "Yes") yes = pos.qty;
+      else if (pos.type === "No") no = pos.qty;
+    }
+    return { yesShares: yes, noShares: no };
+  }, [marketId, positions]);
+
+  const marketOpenOrders = useMemo(() => {
+    if (!marketId) {
+      return [];
+    }
+    return openOrders.filter(
+      (order) =>
+        order.marketId === marketId &&
+        (order.status === "Open" || order.status === "Partial"),
+    );
+  }, [marketId, openOrders]);
 
   if (!market) {
     return (
@@ -112,12 +145,9 @@ export function TradePanel({
     : market.resolution;
   const isResolved = resolution !== null;
 
-  const yesShares =
-    positions.find((p) => p.marketId === market.id && p.type === "Yes")?.qty ??
-    0;
-  const noShares =
-    positions.find((p) => p.marketId === market.id && p.type === "No")?.qty ??
-    0;
+  const isSubmittingCurrentMarket = submittingMarketId === market.id;
+  const isLocked = isOrderbookLocked || isSubmittingCurrentMarket;
+
   const selectedSideShares = side === "Yes" ? yesShares : noShares;
   const mergeablePairs = Math.min(yesShares, noShares);
 
@@ -160,6 +190,9 @@ export function TradePanel({
 
   const handleSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (isLocked) {
+      return;
+    }
     setValidationError(null);
 
     if (!isConnected) {
@@ -179,31 +212,32 @@ export function TradePanel({
       return;
     }
 
-    setSubmitting(true);
+    const targetMarketId = market.id;
+    setSubmittingMarketId(targetMarketId);
     try {
       let ok = false;
       if (tab === "buy") {
         ok = await onSubmitBuy({
-          marketId: market.id,
+          marketId: targetMarketId,
           amount: parsedQty,
           price: parsedPrice,
           type: side,
         });
       } else if (tab === "sell") {
         ok = await onSubmitSell({
-          marketId: market.id,
+          marketId: targetMarketId,
           amount: parsedQty,
           price: parsedPrice,
           type: side,
         });
       } else if (tab === "split") {
         ok = await onSubmitSplit({
-          marketId: market.id,
+          marketId: targetMarketId,
           amount: parsedQty,
         });
       } else {
         ok = await onSubmitMerge({
-          marketId: market.id,
+          marketId: targetMarketId,
           amount: parsedQty,
         });
       }
@@ -211,11 +245,14 @@ export function TradePanel({
         setValidationError(null);
       }
     } finally {
-      setSubmitting(false);
+      setSubmittingMarketId((prev) => (prev === targetMarketId ? null : prev));
     }
   };
 
   const handleCancel = async (order: OrderHistoryItem) => {
+    if (isLocked || cancellingOrderId !== null) {
+      return;
+    }
     setCancellingOrderId(order.id);
     try {
       await onCancelOrder({
@@ -227,15 +264,9 @@ export function TradePanel({
     }
   };
 
-  const marketOpenOrders = openOrders.filter(
-    (order) =>
-      order.marketId === market.id &&
-      (order.status === "Open" || order.status === "Partial"),
-  );
-
   return (
     <div className="pm-stack">
-      <div className="pm-ticket">
+      <div className={`pm-ticket${isLocked ? " pm-ticket--locked" : ""}`}>
         <div className="pm-tabs" role="tablist" aria-label="Order action">
           {TRADE_TABS.map((item) => {
             const isActive = tab === item.id;
@@ -263,6 +294,20 @@ export function TradePanel({
               <span>
                 Market resolved ({resolution}). New orders, splits, and merges are
                 disabled.
+              </span>
+            </div>
+          )}
+
+          {isLocked && (
+            <div
+              className="pm-alert pm-alert--lock text-xs"
+              role="status"
+              aria-live="polite"
+            >
+              <span>
+                <strong>Orderbook Locked:</strong>{" "}
+                {orderbookLockReason ??
+                  "Locking orderbook & executing trade atomically…"}
               </span>
             </div>
           )}
@@ -646,7 +691,7 @@ export function TradePanel({
           ) : (
             <button
               type="submit"
-              disabled={isResolved || submitting}
+              disabled={isResolved || isLocked}
               className={`pm-btn pm-btn--lg pm-btn--block ${
                 tab === "buy" || tab === "sell"
                   ? side === "Yes"
@@ -655,8 +700,8 @@ export function TradePanel({
                   : "pm-btn--primary"
               }`}
             >
-              {submitting
-                ? "Submitting…"
+              {isLocked
+                ? "Orderbook Locked…"
                 : tab === "buy"
                   ? `Buy ${side} @ ${isValidPrice ? formatPriceCents(parsedPrice) : "—"}`
                   : tab === "sell"
@@ -741,10 +786,14 @@ export function TradePanel({
                   <button
                     type="button"
                     className="pm-btn pm-btn--danger pm-btn--xs"
-                    disabled={isCancelling}
+                    disabled={isCancelling || isLocked}
                     onClick={() => handleCancel(order)}
                   >
-                    {isCancelling ? "Cancelling…" : "Cancel"}
+                    {isCancelling
+                      ? "Cancelling…"
+                      : isLocked
+                        ? "Locked"
+                        : "Cancel"}
                   </button>
                 </div>
               );
@@ -754,4 +803,4 @@ export function TradePanel({
       </div>
     </div>
   );
-}
+});

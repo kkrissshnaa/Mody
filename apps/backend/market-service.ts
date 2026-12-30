@@ -16,6 +16,140 @@ import { HttpError, MAX_POSTGRES_INT32 } from "./validators";
 export type TxClient = Prisma.TransactionClient;
 export type DbClient = PrismaClient | TxClient;
 
+export const MARKET_TX_OPTIONS = {
+  maxWait: 10_000,
+  timeout: 15_000,
+} as const;
+
+const MAX_TRANSIENT_TX_ATTEMPTS = 3;
+const TRANSIENT_TX_ERROR_CODES = new Set(["40P01", "40001", "P2034"]);
+
+const marketOrderbookLocks = new Map<string, Promise<void>>();
+
+/** Acquires an exclusive in-process FIFO lock for a single market's orderbook and returns a release callback. */
+export async function acquireOrderbookLock(
+  marketId: string,
+): Promise<() => void> {
+  const previousTail =
+    marketOrderbookLocks.get(marketId) ?? Promise.resolve();
+  let releaseCurrent!: () => void;
+  const currentTail = new Promise<void>((resolve) => {
+    releaseCurrent = resolve;
+  });
+  const chainedTail = previousTail.then(() => currentTail);
+  marketOrderbookLocks.set(marketId, chainedTail);
+
+  await previousTail;
+
+  let released = false;
+  return () => {
+    if (released) return;
+    released = true;
+    releaseCurrent();
+    if (marketOrderbookLocks.get(marketId) === chainedTail) {
+      marketOrderbookLocks.delete(marketId);
+    }
+  };
+}
+
+/** Serializes async mutations on the same marketId in FIFO order while different markets proceed concurrently. */
+export async function withMarketOrderbookLock<T>(
+  marketId: string,
+  fn: () => Promise<T>,
+): Promise<T> {
+  const release = await acquireOrderbookLock(marketId);
+  try {
+    return await fn();
+  } finally {
+    release();
+  }
+}
+
+export { withMarketOrderbookLock as withOrderbookLock };
+
+/** Returns the number of markets currently holding or waiting on an in-process orderbook lock. */
+export function getActiveOrderbookLockCount(): number {
+  return marketOrderbookLocks.size;
+}
+
+function readErrorStringProp(
+  obj: Record<string, unknown>,
+  key: string,
+): string | undefined {
+  const value = obj[key];
+  return typeof value === "string" ? value : undefined;
+}
+
+/** Checks whether an error is a transient Postgres deadlock or serialization conflict safe to retry at tx start. */
+export function isTransientTransactionError(error: unknown): boolean {
+  const queue: unknown[] = [error];
+  const visited = new Set<unknown>();
+
+  while (queue.length > 0) {
+    const current = queue.shift();
+    if (!current || typeof current !== "object" || visited.has(current)) {
+      continue;
+    }
+    visited.add(current);
+
+    const record = current as Record<string, unknown>;
+    const code =
+      readErrorStringProp(record, "code") ??
+      readErrorStringProp(record, "originalCode");
+    if (code && TRANSIENT_TX_ERROR_CODES.has(code.toUpperCase())) {
+      return true;
+    }
+
+    const kind = readErrorStringProp(record, "kind");
+    if (kind === "TransactionWriteConflict") {
+      return true;
+    }
+
+    const message = readErrorStringProp(record, "message");
+    if (message) {
+      const normalized = message.toLowerCase();
+      if (
+        normalized.includes("deadlock detected") ||
+        normalized.includes("could not serialize access") ||
+        normalized.includes("write conflict")
+      ) {
+        return true;
+      }
+    }
+
+    if ("meta" in record) queue.push(record.meta);
+    if ("cause" in record) queue.push(record.cause);
+    if ("driverAdapterError" in record) queue.push(record.driverAdapterError);
+  }
+
+  return false;
+}
+
+/** Executes a market mutation under the per-market FIFO lock and an atomic DB transaction with bounded transient retry. */
+export async function runMarketTransaction<T>(
+  db: PrismaClient,
+  marketId: string,
+  fn: (tx: TxClient) => Promise<T>,
+): Promise<T> {
+  return withMarketOrderbookLock(marketId, async () => {
+    let attempt = 0;
+    while (true) {
+      try {
+        return await db.$transaction(fn, MARKET_TX_OPTIONS);
+      } catch (error) {
+        attempt += 1;
+        if (
+          attempt >= MAX_TRANSIENT_TX_ATTEMPTS ||
+          !isTransientTransactionError(error)
+        ) {
+          throw error;
+        }
+        await new Promise((resolve) => setTimeout(resolve, 10 * attempt));
+      }
+    }
+  });
+}
+
 export interface MarketRow {
   id: string;
   title: string;
@@ -49,9 +183,81 @@ export function formatMarketSummary(market: MarketRow) {
   };
 }
 
-/** Acquires a row-level lock on a market inside a transaction. */
-export async function lockMarket(tx: TxClient, marketId: string) {
-  await tx.$queryRaw`SELECT id FROM "Market" WHERE id = ${marketId} FOR UPDATE`;
+/** Formats a market's public summarized Yes/No orderbooks for API responses. */
+export function formatMarketOrderbook(market: {
+  id: string;
+  resolution: PositionType | null;
+  totalQty: number;
+  yesOrderbook: unknown;
+  noOrderbook: unknown;
+}) {
+  return {
+    marketId: market.id,
+    resolution: market.resolution,
+    totalQty: market.totalQty,
+    yes: summarizeOrderbook(market.yesOrderbook),
+    no: summarizeOrderbook(market.noOrderbook),
+  };
+}
+
+/** Extracts the public orderbook payload from an already-summarized MarketSummary. */
+export function marketSummaryToOrderbook(
+  summary: ReturnType<typeof formatMarketSummary>,
+) {
+  return {
+    marketId: summary.id,
+    resolution: summary.resolution,
+    totalQty: summary.totalQty,
+    yes: summary.yesOrderbook,
+    no: summary.noOrderbook,
+  };
+}
+
+function normalizeMarketRow(row: MarketRow): MarketRow {
+  return {
+    ...row,
+    createdAt:
+      row.createdAt instanceof Date ? row.createdAt : new Date(row.createdAt),
+    updatedAt:
+      row.updatedAt instanceof Date ? row.updatedAt : new Date(row.updatedAt),
+  };
+}
+
+/** Acquires a per-market transaction advisory lock and row-level FOR UPDATE lock in one query. */
+export async function lockMarket(
+  tx: TxClient,
+  marketId: string,
+): Promise<MarketRow> {
+  const advisoryKey = `orderbook:${marketId}`;
+  const rows = await tx.$queryRaw<MarketRow[]>`
+    WITH advisory AS MATERIALIZED (
+      SELECT 1 AS locked
+      FROM pg_advisory_xact_lock(
+        ('x' || substr(md5(${advisoryKey}::text), 1, 16))::bit(64)::bigint
+      )
+    )
+    SELECT
+      m.id,
+      m.title,
+      m.desciption AS "description",
+      m."resolutionDescription",
+      m."yesOrderbook",
+      m."noOrderbook",
+      m."totalQty",
+      m.resolution,
+      m."creatorId",
+      m."createdAt",
+      m."updatedAt"
+    FROM "Market" m
+    CROSS JOIN advisory
+    WHERE m.id = ${marketId}
+    FOR UPDATE OF m
+  `;
+
+  if (rows.length > 0) {
+    return normalizeMarketRow(rows[0]!);
+  }
+
   const market = await tx.market.findUnique({ where: { id: marketId } });
   if (!market) {
     throw new HttpError(404, "Market not found");
@@ -60,12 +266,46 @@ export async function lockMarket(tx: TxClient, marketId: string) {
 }
 
 /** Locks a market and rejects already-resolved markets. */
-export async function lockOpenMarket(tx: TxClient, marketId: string) {
+export async function lockOpenMarket(
+  tx: TxClient,
+  marketId: string,
+): Promise<MarketRow> {
   const market = await lockMarket(tx, marketId);
   if (market.resolution !== null) {
     throw new HttpError(400, "Market is already resolved");
   }
   return market;
+}
+
+/** Persists market orderbook/liquidity changes with Compare-And-Swap on resolution and updatedAt. */
+export async function persistMarketOrderbookCas(
+  tx: TxClient,
+  params: {
+    marketId: string;
+    expectedResolution: PositionType | null;
+    expectedUpdatedAt: Date;
+    expectedTotalQtyGte?: number;
+    data: Prisma.MarketUpdateManyMutationInput;
+  },
+): Promise<void> {
+  const result = await tx.market.updateMany({
+    where: {
+      id: params.marketId,
+      resolution: params.expectedResolution,
+      updatedAt: params.expectedUpdatedAt,
+      ...(params.expectedTotalQtyGte !== undefined
+        ? { totalQty: { gte: params.expectedTotalQtyGte } }
+        : {}),
+    },
+    data: params.data,
+  });
+
+  if (result.count !== 1) {
+    throw new HttpError(
+      409,
+      "Orderbook state changed concurrently; transaction rolled back",
+    );
+  }
 }
 
 export const USER_BALANCE_SELECT = {
@@ -102,9 +342,26 @@ export function formatUserBalance(user: UserBalanceRecord) {
   };
 }
 
-/** Acquires a row-level lock on a user inside a transaction. */
-export async function lockUser(tx: TxClient, userId: string) {
-  await tx.$queryRaw`SELECT id FROM "User" WHERE id = ${userId} FOR UPDATE`;
+/** Acquires a row-level lock on a user inside a transaction and returns balance fields directly. */
+export async function lockUser(
+  tx: TxClient,
+  userId: string,
+): Promise<UserBalanceRecord> {
+  const rows = await tx.$queryRaw<UserBalanceRecord[]>`
+    SELECT
+      id,
+      address,
+      username,
+      "tradeTokenBalance",
+      "bonusBalance",
+      "bonusGranted"
+    FROM "User"
+    WHERE id = ${userId}
+    FOR UPDATE
+  `;
+  if (rows.length > 0) {
+    return rows[0]!;
+  }
   const user = await tx.user.findUnique({
     where: { id: userId },
     select: USER_BALANCE_SELECT,
@@ -115,22 +372,117 @@ export async function lockUser(tx: TxClient, userId: string) {
   return user;
 }
 
-/** Acquires a row-level lock on a user's positions in a market. */
+/** Locks multiple User rows in sorted ID order to prevent AB-BA deadlocks across transactions. */
+export async function lockUsers(
+  tx: TxClient,
+  userIds: string[],
+): Promise<Map<string, UserBalanceRecord>> {
+  const sortedIds = Array.from(new Set(userIds)).sort();
+  const locked = new Map<string, UserBalanceRecord>();
+  if (sortedIds.length === 0) {
+    return locked;
+  }
+  if (sortedIds.length === 1) {
+    const user = await lockUser(tx, sortedIds[0]!);
+    locked.set(user.id, user);
+    return locked;
+  }
+
+  const rows = await tx.$queryRaw<UserBalanceRecord[]>`
+    SELECT
+      id,
+      address,
+      username,
+      "tradeTokenBalance",
+      "bonusBalance",
+      "bonusGranted"
+    FROM "User"
+    WHERE id = ANY(${sortedIds}::text[])
+    ORDER BY id ASC
+    FOR UPDATE
+  `;
+
+  if (rows.length > 0) {
+    for (const row of rows) {
+      locked.set(row.id, row);
+    }
+    if (locked.size !== sortedIds.length) {
+      throw new HttpError(404, "User not found");
+    }
+    return locked;
+  }
+
+  if (typeof tx.user.findMany === "function") {
+    const users = await tx.user.findMany({
+      where: { id: { in: sortedIds } },
+      select: USER_BALANCE_SELECT,
+    });
+    for (const user of users) {
+      locked.set(user.id, user);
+    }
+  } else {
+    for (const id of sortedIds) {
+      const user = await tx.user.findUnique({
+        where: { id },
+        select: USER_BALANCE_SELECT,
+      });
+      if (user) {
+        locked.set(user.id, user);
+      }
+    }
+  }
+
+  if (locked.size !== sortedIds.length) {
+    throw new HttpError(404, "User not found");
+  }
+  return locked;
+}
+
+/** Acquires a row-level lock on a user's positions in a market in deterministic order. */
 export async function lockUserMarketPositions(
   tx: TxClient,
   userId: string,
   marketId: string,
 ) {
-  await tx.$queryRaw`SELECT id FROM "Position" WHERE "userId" = ${userId} AND "marketId" = ${marketId} FOR UPDATE`;
+  await tx.$queryRaw`
+    SELECT id
+    FROM "Position"
+    WHERE "userId" = ${userId} AND "marketId" = ${marketId}
+    ORDER BY type ASC, id ASC
+    FOR UPDATE
+  `;
 }
 
-/** Atomically debits trade tokens for trading/collateralized operations, spending bonusBalance first. */
-export async function debitTradeTokens(
+/** Batch-locks market positions for multiple users in sorted order to prevent deadlocks. */
+export async function lockUsersMarketPositions(
   tx: TxClient,
-  userId: string,
+  userIds: string[],
+  marketId: string,
+): Promise<void> {
+  const sortedIds = Array.from(new Set(userIds)).sort();
+  if (sortedIds.length === 0) {
+    return;
+  }
+  if (sortedIds.length === 1) {
+    await lockUserMarketPositions(tx, sortedIds[0]!, marketId);
+    return;
+  }
+  await tx.$queryRaw`
+    SELECT id
+    FROM "Position"
+    WHERE "marketId" = ${marketId}
+      AND "userId" = ANY(${sortedIds}::text[])
+    ORDER BY "userId" ASC, type ASC, id ASC
+    FOR UPDATE
+  `;
+}
+
+/** Debits trade tokens from an already-locked user, spending bonusBalance first. */
+export async function debitLockedUser(
+  tx: TxClient,
+  user: UserBalanceRecord,
   amount: number,
-): Promise<{ bonusUsed: number }> {
-  const user = await lockUser(tx, userId);
+): Promise<{ bonusUsed: number; updatedUser: UserBalanceRecord }> {
   if (user.tradeTokenBalance < amount) {
     throw new HttpError(
       400,
@@ -138,14 +490,25 @@ export async function debitTradeTokens(
     );
   }
   const bonusUsed = Math.min(user.bonusBalance, amount);
-  await tx.user.update({
-    where: { id: userId },
+  const updatedUser = await tx.user.update({
+    where: { id: user.id },
     data: {
       tradeTokenBalance: { decrement: amount },
       ...(bonusUsed > 0 ? { bonusBalance: { decrement: bonusUsed } } : {}),
     },
+    select: USER_BALANCE_SELECT,
   });
-  return { bonusUsed };
+  return { bonusUsed, updatedUser };
+}
+
+/** Atomically debits trade tokens for trading/collateralized operations, spending bonusBalance first. */
+export async function debitTradeTokens(
+  tx: TxClient,
+  userId: string,
+  amount: number,
+): Promise<{ bonusUsed: number; updatedUser: UserBalanceRecord }> {
+  const user = await lockUser(tx, userId);
+  return debitLockedUser(tx, user, amount);
 }
 
 /** Credits trade tokens and bonus recovery to an already-locked user with int32 overflow checks. */
@@ -154,9 +517,9 @@ export async function creditLockedUser(
   user: UserBalanceRecord,
   amount: number,
   bonusRecovered = 0,
-) {
+): Promise<UserBalanceRecord> {
   const safeBonus = Math.min(amount, Math.max(0, bonusRecovered));
-  if (amount <= 0 && safeBonus <= 0) return;
+  if (amount <= 0 && safeBonus <= 0) return user;
 
   if (user.tradeTokenBalance + amount > MAX_POSTGRES_INT32) {
     throw new HttpError(
@@ -170,12 +533,13 @@ export async function creditLockedUser(
       "Resulting bonus balance exceeds maximum integer limit",
     );
   }
-  await tx.user.update({
+  return tx.user.update({
     where: { id: user.id },
     data: {
       ...(amount > 0 ? { tradeTokenBalance: { increment: amount } } : {}),
       ...(safeBonus > 0 ? { bonusBalance: { increment: safeBonus } } : {}),
     },
+    select: USER_BALANCE_SELECT,
   });
 }
 
@@ -185,12 +549,12 @@ export async function creditTradeTokens(
   userId: string,
   amount: number,
   bonusRecovered = 0,
-) {
+): Promise<UserBalanceRecord | null> {
   const safeBonus = Math.min(amount, Math.max(0, bonusRecovered));
-  if (amount <= 0 && safeBonus <= 0) return;
+  if (amount <= 0 && safeBonus <= 0) return null;
 
   const user = await lockUser(tx, userId);
-  await creditLockedUser(tx, user, amount, safeBonus);
+  return creditLockedUser(tx, user, amount, safeBonus);
 }
 
 /** Adds Yes/No shares and optional bonus cost basis to a user's market position. */
@@ -223,8 +587,8 @@ export async function addShares(
   });
 }
 
-/** Atomically deducts available shares and proportional bonusCost from a user's market position. */
-export async function deductShares(
+/** Deducts shares and proportional bonusCost from an already-locked position. */
+export async function deductLockedShares(
   tx: TxClient,
   userId: string,
   marketId: string,
@@ -232,7 +596,6 @@ export async function deductShares(
   qty: number,
   errorMessage: string,
 ) {
-  await lockUserMarketPositions(tx, userId, marketId);
   const existing = await tx.position.findUnique({
     where: {
       userId_marketId_type: { userId, marketId, type },
@@ -259,6 +622,19 @@ export async function deductShares(
   });
 
   return { position, bonusBasisUsed };
+}
+
+/** Atomically deducts available shares and proportional bonusCost from a user's market position. */
+export async function deductShares(
+  tx: TxClient,
+  userId: string,
+  marketId: string,
+  type: PositionType,
+  qty: number,
+  errorMessage: string,
+) {
+  await lockUserMarketPositions(tx, userId, marketId);
+  return deductLockedShares(tx, userId, marketId, type, qty, errorMessage);
 }
 
 export interface BookBonusSide {
@@ -462,7 +838,7 @@ export async function resolvePredictionMarket(
     actor?: { userId: string; isAdmin: boolean };
   },
 ) {
-  return db.$transaction(async (tx) => {
+  return runMarketTransaction(db, params.marketId, async (tx) => {
     const market = await lockOpenMarket(tx, params.marketId);
 
     if (params.actor) {
@@ -481,6 +857,7 @@ export async function resolvePredictionMarket(
       string,
       { userId: string; type: PositionType; qty: number; bonusCost: number }
     >();
+    const askUserIds = new Set<string>();
     const cancelledOrderIds: string[] = [];
 
     for (const bid of [...yesBook.bids, ...noBook.bids]) {
@@ -499,6 +876,7 @@ export async function resolvePredictionMarket(
 
     for (const ask of yesBook.asks) {
       cancelledOrderIds.push(ask.id);
+      askUserIds.add(ask.userId);
       const key = `${ask.userId}:Yes`;
       const current = askRestores.get(key);
       askRestores.set(key, {
@@ -512,6 +890,7 @@ export async function resolvePredictionMarket(
 
     for (const ask of noBook.asks) {
       cancelledOrderIds.push(ask.id);
+      askUserIds.add(ask.userId);
       const key = `${ask.userId}:No`;
       const current = askRestores.get(key);
       askRestores.set(key, {
@@ -523,9 +902,21 @@ export async function resolvePredictionMarket(
       });
     }
 
+    // Canonical lock order: Market (already locked) -> Users (sorted) -> Positions (sorted).
+    const sortedUserIds = Array.from(
+      new Set([...bidRefunds.keys(), ...askUserIds]),
+    ).sort();
+    const lockedUsers = await lockUsers(tx, sortedUserIds);
+    await lockUsersMarketPositions(
+      tx,
+      Array.from(askUserIds),
+      params.marketId,
+    );
+
     for (const refundUserId of Array.from(bidRefunds.keys()).sort()) {
       const refund = bidRefunds.get(refundUserId)!;
-      await creditTradeTokens(tx, refundUserId, refund.tokens, refund.bonus);
+      const lockedUser = lockedUsers.get(refundUserId)!;
+      await creditLockedUser(tx, lockedUser, refund.tokens, refund.bonus);
     }
 
     for (const restoreKey of Array.from(askRestores.keys()).sort()) {

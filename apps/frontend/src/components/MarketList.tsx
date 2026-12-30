@@ -1,4 +1,4 @@
-import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import { memo, useCallback, useEffect, useMemo, useRef, useState } from "react";
 import {
   calcImpliedProb,
   formatDateTime,
@@ -61,7 +61,116 @@ function getMarketYesProbability(market: Market): number | null {
   return null;
 }
 
-export function MarketList({
+interface MarketCardProps {
+  market: Market;
+  isSelected: boolean;
+  onSelect: (marketId: string) => void;
+}
+
+const MarketCard = memo(function MarketCard({
+  market,
+  isSelected,
+  onSelect,
+}: MarketCardProps) {
+  const yesProb = getMarketYesProbability(market);
+  const yesBarPct = yesProb ?? 50;
+  const noBarPct = 100 - yesBarPct;
+  const orderCount = market.orderCount ?? 0;
+
+  return (
+    <button
+      type="button"
+      data-market-id={market.id}
+      className={`pm-market-card${isSelected ? " pm-market-card--active" : ""}`}
+      aria-pressed={isSelected}
+      onClick={() => onSelect(market.id)}
+    >
+      <div
+        className="pm-row-between"
+        style={{ alignItems: "flex-start", width: "100%" }}
+      >
+        <span className="pm-market-title">{market.title}</span>
+        {market.resolution === null ? (
+          <span className="pm-badge pm-badge--open">Open</span>
+        ) : (
+          <span
+            className={`pm-badge ${
+              market.resolution === "Yes" ? "pm-badge--yes" : "pm-badge--no"
+            }`}
+          >
+            Resolved · {market.resolution}
+          </span>
+        )}
+      </div>
+
+      <p className="pm-market-desc">{market.description}</p>
+
+      <div className="pm-prob-group" style={{ width: "100%" }}>
+        <div className="pm-prob-labels">
+          <span className="text-yes">
+            Yes {yesProb !== null ? formatPercent(yesProb) : "—"}
+          </span>
+          <span className="text-no">
+            No {yesProb !== null ? formatPercent(100 - yesProb) : "—"}
+          </span>
+        </div>
+        <div className="pm-prob-bar" aria-hidden="true">
+          <div
+            className="pm-prob-fill-yes"
+            style={{
+              width: `${yesBarPct}%`,
+              opacity: yesProb === null ? 0.35 : 1,
+            }}
+          />
+          <div
+            className="pm-prob-fill-no"
+            style={{
+              width: `${noBarPct}%`,
+              opacity: yesProb === null ? 0.35 : 1,
+            }}
+          />
+        </div>
+      </div>
+
+      <div className="pm-outcome-pills" style={{ width: "100%" }}>
+        <div
+          className="pm-outcome-pill pm-outcome-pill--yes"
+          title="Best Yes Bid / Ask"
+        >
+          <span>Yes B/A</span>
+          <span>
+            {formatPriceCents(market.yesOrderbook.bestBid)} /{" "}
+            {formatPriceCents(market.yesOrderbook.bestAsk)}
+          </span>
+        </div>
+        <div
+          className="pm-outcome-pill pm-outcome-pill--no"
+          title="Best No Bid / Ask"
+        >
+          <span>No B/A</span>
+          <span>
+            {formatPriceCents(market.noOrderbook.bestBid)} /{" "}
+            {formatPriceCents(market.noOrderbook.bestAsk)}
+          </span>
+        </div>
+      </div>
+
+      <div className="pm-market-meta" style={{ width: "100%" }}>
+        <span
+          title={`${formatShares(orderCount)} ${orderCount === 1 ? "order" : "orders"} · ${formatShares(market.totalQty)} minted pairs`}
+        >
+          {formatShares(orderCount)} {orderCount === 1 ? "order" : "orders"} ·{" "}
+          {formatShares(market.totalQty)} pairs
+        </span>
+        <span style={{ flexShrink: 0 }}>
+          {formatDateTime(market.createdAt)}
+        </span>
+      </div>
+    </button>
+  );
+});
+
+export const MarketList = memo(function MarketList({
   markets,
   selectedMarketId,
   loading,
@@ -77,7 +186,7 @@ export function MarketList({
 
   const railRef = useRef<HTMLDivElement | null>(null);
 
-  const { openCount, resolvedCount, filteredMarkets } = useMemo(() => {
+  const { openCount, resolvedCount } = useMemo(() => {
     let open = 0;
     let resolved = 0;
     for (const market of markets) {
@@ -87,7 +196,10 @@ export function MarketList({
         resolved += 1;
       }
     }
+    return { openCount: open, resolvedCount: resolved };
+  }, [markets]);
 
+  const filteredMarkets = useMemo(() => {
     const query = searchQuery.trim().toLowerCase();
     const filtered = markets.filter((market) => {
       if (statusFilter === "open" && market.resolution !== null) {
@@ -106,11 +218,7 @@ export function MarketList({
       );
     });
 
-    return {
-      openCount: open,
-      resolvedCount: resolved,
-      filteredMarkets: sortMarkets(filtered, sortBy),
-    };
+    return sortMarkets(filtered, sortBy);
   }, [markets, searchQuery, sortBy, statusFilter]);
 
   const updateRailScrollState = useCallback(() => {
@@ -149,7 +257,7 @@ export function MarketList({
       observer?.disconnect();
       window.removeEventListener("resize", updateRailScrollState);
     };
-  }, [filteredMarkets, loading, updateRailScrollState]);
+  }, [filteredMarkets.length, loading, updateRailScrollState]);
 
   useEffect(() => {
     if (!selectedMarketId) {
@@ -175,12 +283,12 @@ export function MarketList({
     });
   }, [selectedMarketId]);
 
-  const handleScrollRail = (direction: -1 | 1) => {
+  const handleScrollRail = useCallback((direction: -1 | 1) => {
     railRef.current?.scrollBy({
       left: direction * RAIL_SCROLL_STEP_PX,
       behavior: "smooth",
     });
-  };
+  }, []);
 
   return (
     <section className="pm-stack" aria-label="Prediction Markets">
@@ -332,113 +440,17 @@ export function MarketList({
             className="pm-cards-rail"
             onScroll={updateRailScrollState}
           >
-            {filteredMarkets.map((market) => {
-              const isSelected = market.id === selectedMarketId;
-              const yesProb = getMarketYesProbability(market);
-              const yesBarPct = yesProb ?? 50;
-              const noBarPct = 100 - yesBarPct;
-              const orderCount = market.orderCount ?? 0;
-
-              return (
-                <button
-                  key={market.id}
-                  type="button"
-                  data-market-id={market.id}
-                  className={`pm-market-card${isSelected ? " pm-market-card--active" : ""}`}
-                  aria-pressed={isSelected}
-                  onClick={() => onSelectMarket(market.id)}
-                >
-                  <div
-                    className="pm-row-between"
-                    style={{ alignItems: "flex-start", width: "100%" }}
-                  >
-                    <span className="pm-market-title">{market.title}</span>
-                    {market.resolution === null ? (
-                      <span className="pm-badge pm-badge--open">Open</span>
-                    ) : (
-                      <span
-                        className={`pm-badge ${
-                          market.resolution === "Yes"
-                            ? "pm-badge--yes"
-                            : "pm-badge--no"
-                        }`}
-                      >
-                        Resolved · {market.resolution}
-                      </span>
-                    )}
-                  </div>
-
-                  <p className="pm-market-desc">{market.description}</p>
-
-                  <div className="pm-prob-group" style={{ width: "100%" }}>
-                    <div className="pm-prob-labels">
-                      <span className="text-yes">
-                        Yes {yesProb !== null ? formatPercent(yesProb) : "—"}
-                      </span>
-                      <span className="text-no">
-                        No{" "}
-                        {yesProb !== null ? formatPercent(100 - yesProb) : "—"}
-                      </span>
-                    </div>
-                    <div className="pm-prob-bar" aria-hidden="true">
-                      <div
-                        className="pm-prob-fill-yes"
-                        style={{
-                          width: `${yesBarPct}%`,
-                          opacity: yesProb === null ? 0.35 : 1,
-                        }}
-                      />
-                      <div
-                        className="pm-prob-fill-no"
-                        style={{
-                          width: `${noBarPct}%`,
-                          opacity: yesProb === null ? 0.35 : 1,
-                        }}
-                      />
-                    </div>
-                  </div>
-
-                  <div className="pm-outcome-pills" style={{ width: "100%" }}>
-                    <div
-                      className="pm-outcome-pill pm-outcome-pill--yes"
-                      title="Best Yes Bid / Ask"
-                    >
-                      <span>Yes B/A</span>
-                      <span>
-                        {formatPriceCents(market.yesOrderbook.bestBid)} /{" "}
-                        {formatPriceCents(market.yesOrderbook.bestAsk)}
-                      </span>
-                    </div>
-                    <div
-                      className="pm-outcome-pill pm-outcome-pill--no"
-                      title="Best No Bid / Ask"
-                    >
-                      <span>No B/A</span>
-                      <span>
-                        {formatPriceCents(market.noOrderbook.bestBid)} /{" "}
-                        {formatPriceCents(market.noOrderbook.bestAsk)}
-                      </span>
-                    </div>
-                  </div>
-
-                  <div className="pm-market-meta" style={{ width: "100%" }}>
-                    <span
-                      title={`${formatShares(orderCount)} ${orderCount === 1 ? "order" : "orders"} · ${formatShares(market.totalQty)} minted pairs`}
-                    >
-                      {formatShares(orderCount)}{" "}
-                      {orderCount === 1 ? "order" : "orders"} ·{" "}
-                      {formatShares(market.totalQty)} pairs
-                    </span>
-                    <span style={{ flexShrink: 0 }}>
-                      {formatDateTime(market.createdAt)}
-                    </span>
-                  </div>
-                </button>
-              );
-            })}
+            {filteredMarkets.map((market) => (
+              <MarketCard
+                key={market.id}
+                market={market}
+                isSelected={market.id === selectedMarketId}
+                onSelect={onSelectMarket}
+              />
+            ))}
           </div>
         </div>
       )}
     </section>
   );
-}
+});

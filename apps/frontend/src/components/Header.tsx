@@ -1,3 +1,4 @@
+import { memo } from "react";
 import modyLogo from "../assets/mody-logo-transparent.png";
 import { formatCents } from "../lib/format";
 
@@ -11,10 +12,11 @@ interface HeaderProps {
   tradeTokenBalance: number | null;
   onGoHome: () => void;
   onOpenUserWindow: () => void;
+  onPreloadUserWindow?: () => void;
   onConnect: () => void;
 }
 
-export function Header({
+export const Header = memo(function Header({
   activeView,
   isConnected,
   authLoading,
@@ -22,6 +24,7 @@ export function Header({
   tradeTokenBalance,
   onGoHome,
   onOpenUserWindow,
+  onPreloadUserWindow,
   onConnect,
 }: HeaderProps) {
   const isUserWindowOpen = activeView === "user";
@@ -73,6 +76,8 @@ export function Header({
                 aria-label="Open user window"
                 aria-pressed={isUserWindowOpen}
                 title="Open user window"
+                onMouseEnter={onPreloadUserWindow}
+                onFocus={onPreloadUserWindow}
                 onClick={onOpenUserWindow}
               >
                 <svg
@@ -94,4 +99,4 @@ export function Header({
       </div>
     </header>
   );
-}
+});

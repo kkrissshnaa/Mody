@@ -56,6 +56,9 @@ model Market {
   creator               User?          @relation("MarketCreator", fields: [creatorId], references: [id])
   createdAt             DateTime       @default(now())
   updatedAt             DateTime       @updatedAt
+
+  @@index([createdAt])
+  @@index([resolution, createdAt])
 }
 
 model Position {
@@ -69,6 +72,7 @@ model Position {
   market    Market       @relation(fields: [marketId], references: [id])
 
   @@unique([userId, marketId, type])
+  @@index([userId, qty])
 }
 
 model OrderHistory {
@@ -87,6 +91,8 @@ model OrderHistory {
   market       Market        @relation(fields: [marketId], references: [id])
 
   @@index([userId, createdAt])
+  @@index([userId, status, createdAt])
+  @@index([userId, marketId, status])
   @@index([marketId])
 }
 
