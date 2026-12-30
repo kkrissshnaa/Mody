@@ -1047,12 +1047,6 @@ button:disabled {
   border-color: var(--border);
 }
 
-.pm-badge--locked {
-  background-color: var(--warn-bg);
-  color: var(--warn);
-  border-color: var(--warn-border);
-}
-
 .pm-alert {
   display: flex;
   align-items: center;
@@ -1091,33 +1085,10 @@ button:disabled {
   color: var(--warn);
 }
 
-.pm-alert--lock {
-  background-color: var(--warn-bg);
-  border-color: var(--warn-border);
-  color: var(--warn);
-  font-weight: 500;
-}
-
 .pm-alert--stack {
   flex-direction: column;
   align-items: flex-start;
   gap: 8px;
-}
-
-.pm-welcome-banner {
-  background-color: var(--bg-surface);
-  background-image: linear-gradient(135deg,
-      rgba(27, 94, 63, 0.09) 0%,
-      rgba(49, 8, 31, 0.06) 100%);
-  border: 1px solid var(--yes-border);
-  border-radius: var(--radius-lg);
-  box-shadow: var(--shadow-xs);
-  padding: 14px 18px;
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 14px;
-  flex-wrap: wrap;
 }
 
 /* ==========================================================================
@@ -1612,10 +1583,6 @@ button:disabled {
   flex-direction: column;
 }
 
-.pm-orderbook--locked {
-  border-color: var(--warn-border);
-}
-
 .pm-ob-header {
   display: flex;
   align-items: center;
@@ -1772,10 +1739,6 @@ button.pm-ob-row:active:not(:disabled) {
   border-radius: var(--radius-lg);
   box-shadow: var(--shadow-xs);
   overflow: hidden;
-}
-
-.pm-ticket--locked {
-  border-color: var(--warn-border);
 }
 
 .pm-tabs {

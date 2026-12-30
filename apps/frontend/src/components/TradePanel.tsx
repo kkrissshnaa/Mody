@@ -33,7 +33,6 @@ interface TradePanelProps {
   bonusBalance: number | null;
   isConnected: boolean;
   isOrderbookLocked?: boolean;
-  orderbookLockReason?: string | null;
   tab: TradeTab;
   side: PositionType;
   amountInput: string;
@@ -74,7 +73,6 @@ export const TradePanel = memo(function TradePanel({
   bonusBalance,
   isConnected,
   isOrderbookLocked = false,
-  orderbookLockReason = null,
   tab,
   side,
   amountInput,
@@ -266,7 +264,7 @@ export const TradePanel = memo(function TradePanel({
 
   return (
     <div className="pm-stack">
-      <div className={`pm-ticket${isLocked ? " pm-ticket--locked" : ""}`}>
+      <div className="pm-ticket">
         <div className="pm-tabs" role="tablist" aria-label="Order action">
           {TRADE_TABS.map((item) => {
             const isActive = tab === item.id;
@@ -294,20 +292,6 @@ export const TradePanel = memo(function TradePanel({
               <span>
                 Market resolved ({resolution}). New orders, splits, and merges are
                 disabled.
-              </span>
-            </div>
-          )}
-
-          {isLocked && (
-            <div
-              className="pm-alert pm-alert--lock text-xs"
-              role="status"
-              aria-live="polite"
-            >
-              <span>
-                <strong>Orderbook Locked:</strong>{" "}
-                {orderbookLockReason ??
-                  "Locking orderbook & executing trade atomically…"}
               </span>
             </div>
           )}
@@ -589,7 +573,7 @@ export const TradePanel = memo(function TradePanel({
                 </div>
                 <div className="pm-summary-row">
                   <span className="pm-summary-label">
-                    Shares Locked / Sold
+                    Shares Sold
                   </span>
                   <span className="pm-summary-value">
                     {formatShares(safeQty)} {side}
@@ -700,8 +684,8 @@ export const TradePanel = memo(function TradePanel({
                   : "pm-btn--primary"
               }`}
             >
-              {isLocked
-                ? "Orderbook Locked…"
+              {isSubmittingCurrentMarket
+                ? "Submitting…"
                 : tab === "buy"
                   ? `Buy ${side} @ ${isValidPrice ? formatPriceCents(parsedPrice) : "—"}`
                   : tab === "sell"
@@ -789,11 +773,7 @@ export const TradePanel = memo(function TradePanel({
                     disabled={isCancelling || isLocked}
                     onClick={() => handleCancel(order)}
                   >
-                    {isCancelling
-                      ? "Cancelling…"
-                      : isLocked
-                        ? "Locked"
-                        : "Cancel"}
+                    {isCancelling ? "Cancelling…" : "Cancel"}
                   </button>
                 </div>
               );
