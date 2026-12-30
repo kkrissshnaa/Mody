@@ -2,6 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import dotenv from "dotenv";
+import type { PoolConfig } from "pg";
 import { PrismaPg } from "@prisma/adapter-pg";
 import { PrismaClient } from "./generated/prisma/client.ts";
 
@@ -148,7 +149,10 @@ export function resolveDatabaseUrl(
   const allowDotenv =
     options.loadDotenv ??
     (options.envFilePath !== undefined ||
-      (isDefaultProcessEnv && !env.VERCEL && env.NODE_ENV !== "test"));
+      (isDefaultProcessEnv &&
+        !env.VERCEL &&
+        !env.VERCEL_ENV &&
+        env.NODE_ENV !== "test"));
 
   let parsedCandidate: { key: DatabaseEnvKey; value: string } | null = null;
   if (allowDotenv) {
@@ -182,20 +186,36 @@ export function resolveDatabaseUrl(
   );
 }
 
+export const DEFAULT_TRANSACTION_OPTIONS = {
+  maxWait: 10_000,
+  timeout: 15_000,
+} as const;
+
+/** Builds tuned pg.Pool configuration for serverless or local development workloads. */
+export function createPgPoolConfig(
+  connectionString: string,
+  isServerless = Boolean(process.env.VERCEL || process.env.VERCEL_ENV),
+): PoolConfig {
+  return {
+    connectionString,
+    max: isServerless ? 3 : 10,
+    idleTimeoutMillis: isServerless ? 10_000 : 30_000,
+    connectionTimeoutMillis: 10_000,
+    allowExitOnIdle: true,
+    keepAlive: true,
+    keepAliveInitialDelayMillis: 10_000,
+    maxLifetimeSeconds: isServerless ? 300 : 1_800,
+  };
+}
+
 const globalForPrisma = globalThis as typeof globalThis & {
   __prisma?: PrismaClient;
 };
 
 function createPrismaClient(): PrismaClient {
-  const isServerless = Boolean(process.env.VERCEL);
+  const isServerless = Boolean(process.env.VERCEL || process.env.VERCEL_ENV);
   const adapter = new PrismaPg(
-    {
-      connectionString: resolveDatabaseUrl(),
-      max: isServerless ? 3 : 10,
-      idleTimeoutMillis: isServerless ? 10_000 : 30_000,
-      connectionTimeoutMillis: 10_000,
-      allowExitOnIdle: true,
-    },
+    createPgPoolConfig(resolveDatabaseUrl(), isServerless),
     {
       onPoolError: (error) => {
         console.error(
@@ -203,10 +223,19 @@ function createPrismaClient(): PrismaClient {
           sanitizePgErrorMessage(error),
         );
       },
+      onConnectionError: (error) => {
+        console.error(
+          "[db] Postgres connection error:",
+          sanitizePgErrorMessage(error),
+        );
+      },
     },
   );
 
-  return new PrismaClient({ adapter });
+  return new PrismaClient({
+    adapter,
+    transactionOptions: DEFAULT_TRANSACTION_OPTIONS,
+  });
 }
 
 /** Returns the cached PrismaClient instance, initializing it lazily on first database access. */

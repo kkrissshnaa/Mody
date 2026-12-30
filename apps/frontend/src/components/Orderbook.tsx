@@ -1,4 +1,4 @@
-import { type CSSProperties, useMemo } from "react";
+import { type CSSProperties, memo, useMemo } from "react";
 import {
   COLLATERAL_PER_SHARE_PAIR,
   formatCents,
@@ -22,6 +22,8 @@ interface OrderbookProps {
   positions: Position[];
   isConnected: boolean;
   redeeming: boolean;
+  isOrderbookLocked?: boolean;
+  orderbookLockReason?: string | null;
   onSelectPrice: (selection: {
     side: PositionType;
     price: number;
@@ -35,6 +37,7 @@ interface OutcomeBookCardProps {
   side: PositionType;
   book: OrderbookSummary;
   isResolved: boolean;
+  isLocked: boolean;
   onSelectPrice: (selection: {
     side: PositionType;
     price: number;
@@ -42,10 +45,11 @@ interface OutcomeBookCardProps {
   }) => void;
 }
 
-function OutcomeBookCard({
+const OutcomeBookCard = memo(function OutcomeBookCard({
   side,
   book,
   isResolved,
+  isLocked,
   onSelectPrice,
 }: OutcomeBookCardProps) {
   const { sortedBids, sortedAsks, maxQty, spread } = useMemo(() => {
@@ -70,8 +74,12 @@ function OutcomeBookCard({
     };
   }, [book]);
 
+  const rowsDisabled = isResolved || isLocked;
+
   return (
-    <div className="pm-card pm-orderbook">
+    <div
+      className={`pm-card pm-orderbook${isLocked ? " pm-orderbook--locked" : ""}`}
+    >
       <div className="pm-ob-header">
         <div className="pm-row">
           <span
@@ -82,6 +90,9 @@ function OutcomeBookCard({
             {side}
           </span>
           <h3 className="pm-card-title">{side} Orderbook</h3>
+          {isLocked && (
+            <span className="pm-badge pm-badge--locked">Locked</span>
+          )}
         </div>
 
         <div className="pm-row text-xs text-secondary tabular-nums">
@@ -112,7 +123,9 @@ function OutcomeBookCard({
         <span>
           {isResolved
             ? "Resting orders cancelled at market resolution"
-            : "Click any price level to populate trade price"}
+            : isLocked
+              ? "Orderbook locked during active mutation"
+              : "Click any price level to populate trade price"}
         </span>
         <span>
           {sortedBids.length} bids · {sortedAsks.length} asks
@@ -140,7 +153,7 @@ function OutcomeBookCard({
                     key={`bid-${level.price}`}
                     type="button"
                     className="pm-ob-row pm-ob-row--bid"
-                    disabled={isResolved}
+                    disabled={rowsDisabled}
                     title={`Select ${side} bid at ${formatPriceCents(level.price)}`}
                     onClick={() =>
                       onSelectPrice({
@@ -186,7 +199,7 @@ function OutcomeBookCard({
                     key={`ask-${level.price}`}
                     type="button"
                     className="pm-ob-row pm-ob-row--ask"
-                    disabled={isResolved}
+                    disabled={rowsDisabled}
                     title={`Select ${side} ask at ${formatPriceCents(level.price)}`}
                     onClick={() =>
                       onSelectPrice({
@@ -214,20 +227,53 @@ function OutcomeBookCard({
       </div>
     </div>
   );
-}
+});
 
-export function Orderbook({
+export const Orderbook = memo(function Orderbook({
   market,
   orderbook,
   loading,
   positions,
   isConnected,
   redeeming,
+  isOrderbookLocked = false,
+  orderbookLockReason = null,
   onSelectPrice,
   onRedeem,
   onRefresh,
 }: OrderbookProps) {
-  if (!market) {
+  const marketId = market?.id ?? "";
+  const hasMatchingOrderbook = Boolean(
+    market && orderbook && orderbook.marketId === market.id,
+  );
+  const yesBook = hasMatchingOrderbook
+    ? orderbook!.yes
+    : (market?.yesOrderbook ?? null);
+  const noBook = hasMatchingOrderbook
+    ? orderbook!.no
+    : (market?.noOrderbook ?? null);
+  const resolution = hasMatchingOrderbook
+    ? orderbook!.resolution
+    : (market?.resolution ?? null);
+  const totalQty = hasMatchingOrderbook
+    ? orderbook!.totalQty
+    : (market?.totalQty ?? 0);
+
+  const isResolved = resolution !== null;
+
+  const winningPosition = useMemo(() => {
+    if (!isResolved || !marketId) {
+      return undefined;
+    }
+    return positions.find(
+      (pos) =>
+        pos.marketId === marketId &&
+        pos.type === resolution &&
+        pos.qty > 0,
+    );
+  }, [isResolved, marketId, positions, resolution]);
+
+  if (!market || !yesBook || !noBook) {
     return (
       <div className="pm-card">
         <div className="pm-empty-state">
@@ -237,32 +283,6 @@ export function Orderbook({
     );
   }
 
-  const yesBook =
-    orderbook && orderbook.marketId === market.id
-      ? orderbook.yes
-      : market.yesOrderbook;
-  const noBook =
-    orderbook && orderbook.marketId === market.id
-      ? orderbook.no
-      : market.noOrderbook;
-  const resolution =
-    orderbook && orderbook.marketId === market.id
-      ? orderbook.resolution
-      : market.resolution;
-  const totalQty =
-    orderbook && orderbook.marketId === market.id
-      ? orderbook.totalQty
-      : market.totalQty;
-
-  const isResolved = resolution !== null;
-  const winningPosition = isResolved
-    ? positions.find(
-        (pos) =>
-          pos.marketId === market.id &&
-          pos.type === resolution &&
-          pos.qty > 0,
-      )
-    : undefined;
   const winningQty = winningPosition?.qty ?? 0;
   const claimablePayout = winningQty * COLLATERAL_PER_SHARE_PAIR;
 
@@ -286,6 +306,14 @@ export function Orderbook({
                   Resolved · {resolution} Won
                 </span>
               )}
+              {isOrderbookLocked && (
+                <span
+                  className="pm-badge pm-badge--locked"
+                  title={orderbookLockReason ?? "Orderbook locked during trade"}
+                >
+                  Orderbook Locked
+                </span>
+              )}
             </div>
             <div className="pm-row text-xs text-muted tabular-nums">
               <span>Minted Pairs: {formatShares(totalQty)}</span>
@@ -298,13 +326,31 @@ export function Orderbook({
             type="button"
             className="pm-btn pm-btn--secondary pm-btn--sm"
             onClick={onRefresh}
-            disabled={loading}
+            disabled={loading || isOrderbookLocked}
           >
-            {loading ? "Syncing…" : "Refresh Book"}
+            {isOrderbookLocked
+              ? "Locked…"
+              : loading
+                ? "Syncing…"
+                : "Refresh Book"}
           </button>
         </div>
 
         <div className="pm-card-body pm-stack-sm">
+          {isOrderbookLocked && (
+            <div
+              className="pm-alert pm-alert--lock text-xs"
+              role="status"
+              aria-live="polite"
+            >
+              <span>
+                <strong>Orderbook Locked:</strong>{" "}
+                {orderbookLockReason ??
+                  "Locking orderbook & executing trade atomically so concurrent requests cannot disturb this market."}
+              </span>
+            </div>
+          )}
+
           <p className="text-sm text-secondary">{market.description}</p>
 
           {market.resolutionDescription && (
@@ -346,14 +392,21 @@ export function Orderbook({
               <button
                 type="button"
                 className="pm-btn pm-btn--yes pm-btn--sm"
-                disabled={!isConnected || winningQty <= 0 || redeeming}
+                disabled={
+                  !isConnected ||
+                  winningQty <= 0 ||
+                  redeeming ||
+                  isOrderbookLocked
+                }
                 onClick={() => onRedeem(market.id)}
               >
                 {redeeming
                   ? "Redeeming…"
-                  : winningQty > 0
-                    ? `Redeem Winning Shares (${formatCents(claimablePayout)})`
-                    : "Redeem Winning Shares"}
+                  : isOrderbookLocked
+                    ? "Locked…"
+                    : winningQty > 0
+                      ? `Redeem Winning Shares (${formatCents(claimablePayout)})`
+                      : "Redeem Winning Shares"}
               </button>
             </div>
           )}
@@ -364,6 +417,7 @@ export function Orderbook({
         side="Yes"
         book={yesBook}
         isResolved={isResolved}
+        isLocked={isOrderbookLocked}
         onSelectPrice={onSelectPrice}
       />
 
@@ -371,8 +425,9 @@ export function Orderbook({
         side="No"
         book={noBook}
         isResolved={isResolved}
+        isLocked={isOrderbookLocked}
         onSelectPrice={onSelectPrice}
       />
     </div>
   );
-}
+});

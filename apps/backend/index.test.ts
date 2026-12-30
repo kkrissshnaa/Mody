@@ -142,10 +142,17 @@ let rawQueries: string[] = [];
 let supabaseGetUserCalls = 0;
 let lastSupabaseCreateClientArgs: [string, string] | null = null;
 let nextDbError: Error | null = null;
+let nextMarketUpdateManyOverride:
+  | ((args: {
+      where: Record<string, unknown>;
+      data: Record<string, unknown>;
+    }) => { count: number } | Promise<{ count: number }>)
+  | null = null;
 let userFindFirstCalls = 0;
 let userFindUniqueCalls = 0;
 let lastPositionInclude: MarketIncludeOption | undefined;
 let lastOrderHistoryInclude: MarketIncludeOption | undefined;
+let lastTransactionOptions: { maxWait?: number; timeout?: number } | undefined;
 let txQueue = Promise.resolve();
 let idCounter = 1;
 
@@ -405,6 +412,18 @@ const mockPrismaTables = {
       if (!user) throw new Error("User not found");
       return pickUserFields(user, select);
     },
+    findMany: async ({
+      where,
+      select,
+    }: {
+      where?: { id?: { in: string[] } };
+      select?: UserSelect;
+    } = {}) => {
+      const ids = where?.id?.in;
+      return dbState.users
+        .filter((u) => !ids || ids.includes(u.id))
+        .map((u) => pickUserFields(u, select));
+    },
     count: async () => dbState.users.length,
   },
   walletTransfer: {
@@ -585,8 +604,15 @@ const mockPrismaTables = {
           };
         });
     },
-    findUnique: async ({ where }: { where: { id: string } }) =>
-      dbState.markets.find((m) => m.id === where.id) ?? null,
+    findUnique: async ({ where }: { where: { id: string } }) => {
+      const market = dbState.markets.find((m) => m.id === where.id);
+      if (!market) return null;
+      return {
+        ...market,
+        yesOrderbook: structuredClone(market.yesOrderbook),
+        noOrderbook: structuredClone(market.noOrderbook),
+      };
+    },
     findUniqueOrThrow: async ({ where }: { where: { id: string } }) => {
       const market = dbState.markets.find((m) => m.id === where.id);
       if (!market) throw new Error("Market not found");
@@ -659,18 +685,56 @@ const mockPrismaTables = {
       where,
       data,
     }: {
-      where: { id: string; totalQty?: { gte: number } };
-      data: { totalQty: { decrement: number } };
+      where: {
+        id: string;
+        resolution?: "Yes" | "No" | null;
+        updatedAt?: Date;
+        totalQty?: { gte: number };
+      };
+      data: {
+        yesOrderbook?: Record<string, unknown>;
+        noOrderbook?: Record<string, unknown>;
+        totalQty?: BalanceMutation;
+        resolution?: "Yes" | "No" | null;
+      };
     }) => {
+      if (nextMarketUpdateManyOverride) {
+        const override = nextMarketUpdateManyOverride;
+        nextMarketUpdateManyOverride = null;
+        return override({ where, data });
+      }
       const market = dbState.markets.find((m) => m.id === where.id);
       if (!market) return { count: 0 };
+      if (
+        where.resolution !== undefined &&
+        market.resolution !== where.resolution
+      ) {
+        return { count: 0 };
+      }
+      if (
+        where.updatedAt !== undefined &&
+        market.updatedAt.getTime() !== where.updatedAt.getTime()
+      ) {
+        return { count: 0 };
+      }
       if (
         where.totalQty?.gte !== undefined &&
         market.totalQty < where.totalQty.gte
       ) {
         return { count: 0 };
       }
-      market.totalQty -= data.totalQty.decrement;
+      if (data.yesOrderbook !== undefined) {
+        market.yesOrderbook = structuredClone(data.yesOrderbook);
+      }
+      if (data.noOrderbook !== undefined) {
+        market.noOrderbook = structuredClone(data.noOrderbook);
+      }
+      if (data.totalQty !== undefined) {
+        market.totalQty = applyBalanceMutation(market.totalQty, data.totalQty);
+      }
+      if (data.resolution !== undefined) {
+        market.resolution = data.resolution;
+      }
       market.updatedAt = new Date();
       return { count: 1 };
     },
@@ -954,7 +1018,9 @@ const mockPrisma = {
   ...mockPrismaTables,
   $transaction: async <T>(
     fn: (tx: typeof mockPrismaTables) => Promise<T>,
+    options?: { maxWait?: number; timeout?: number },
   ): Promise<T> => {
+    lastTransactionOptions = options;
     const run = txQueue.then(async () => {
       const snapshot = cloneState(dbState);
       try {
@@ -1011,6 +1077,12 @@ void mock.module("@supabase/supabase-js", () => ({
 
 const { app, default: defaultApp, isCorsOriginAllowed } = await import("./index");
 const { clearMiddlewareCaches } = await import("./middleware");
+const {
+  acquireOrderbookLock,
+  getActiveOrderbookLockCount,
+  isTransientTransactionError,
+  withMarketOrderbookLock,
+} = await import("./market-service");
 
 function createFakeJwt(payload: Record<string, unknown>): string {
   const header = Buffer.from(JSON.stringify({ alg: "HS256", typ: "JWT" })).toString(
@@ -1085,10 +1157,12 @@ describe("Backend API", () => {
     supabaseGetUserCalls = 0;
     lastSupabaseCreateClientArgs = null;
     nextDbError = null;
+    nextMarketUpdateManyOverride = null;
     userFindFirstCalls = 0;
     userFindUniqueCalls = 0;
     lastPositionInclude = undefined;
     lastOrderHistoryInclude = undefined;
+    lastTransactionOptions = undefined;
     dbState = {
       users: [
         {
@@ -3616,5 +3690,333 @@ describe("Backend API", () => {
     process.env.VERCEL_ENV = "preview";
     expect(isCorsOriginAllowed("http://localhost:5173")).toBe(true);
     expect(isCorsOriginAllowed("https://evil.example.com")).toBe(false);
+  });
+
+  it("serializes same-market orderbook locks in FIFO order while allowing cross-market concurrency and releasing cleanly", async () => {
+    const events: string[] = [];
+
+    const m1Task1 = withMarketOrderbookLock("m-lock-1", async () => {
+      events.push("m1-1:start");
+      await new Promise((resolve) => setTimeout(resolve, 35));
+      events.push("m1-1:end");
+      return "t1";
+    });
+    const m1Task2 = withMarketOrderbookLock("m-lock-1", async () => {
+      events.push("m1-2:start");
+      await new Promise((resolve) => setTimeout(resolve, 10));
+      events.push("m1-2:end");
+      throw new Error("boom");
+    });
+    const m1Task3 = withMarketOrderbookLock("m-lock-1", async () => {
+      events.push("m1-3:start");
+      events.push("m1-3:end");
+      return "t3";
+    });
+    const m2Task = withMarketOrderbookLock("m-lock-2", async () => {
+      events.push("m2:start");
+      await new Promise((resolve) => setTimeout(resolve, 5));
+      events.push("m2:end");
+      return "m2";
+    });
+
+    const settled = await Promise.allSettled([m1Task1, m1Task2, m1Task3, m2Task]);
+    expect(settled[0]).toEqual({ status: "fulfilled", value: "t1" });
+    expect(settled[1]?.status).toBe("rejected");
+    expect(settled[2]).toEqual({ status: "fulfilled", value: "t3" });
+    expect(settled[3]).toEqual({ status: "fulfilled", value: "m2" });
+
+    // m-lock-2 must finish BEFORE m1-1 finishes, proving zero cross-market blocking
+    expect(events.indexOf("m2:end")).toBeLessThan(events.indexOf("m1-1:end"));
+    // m-lock-1 tasks must execute in strict non-overlapping FIFO order
+    expect(events.filter((e) => e.startsWith("m1-"))).toEqual([
+      "m1-1:start",
+      "m1-1:end",
+      "m1-2:start",
+      "m1-2:end",
+      "m1-3:start",
+      "m1-3:end",
+    ]);
+    expect(getActiveOrderbookLockCount()).toBe(0);
+
+    // HTTP level: holding lock on market-open blocks /buy on market-open without blocking /buy on market-other
+    const now = new Date();
+    dbState.markets.push({
+      id: "market-other",
+      title: "ETH > $5k?",
+      description: "Ethereum target",
+      resolutionDescription: "Coinbase ETH-USD",
+      yesOrderbook: { bids: [], asks: [] },
+      noOrderbook: { bids: [], asks: [] },
+      totalQty: 0,
+      resolution: null,
+      creatorId: "user-alice",
+      createdAt: now,
+      updatedAt: now,
+    });
+
+    const releaseOpen = await acquireOrderbookLock("market-open");
+    let openBuyFinished = false;
+    const openBuyPromise = api("/buy", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 5, price: 45, type: "Yes" },
+    }).then((res) => {
+      openBuyFinished = true;
+      return res;
+    });
+
+    const otherBuyRes = await api("/buy", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-other", amount: 5, price: 55, type: "No" },
+    });
+    expect(otherBuyRes.status).toBe(200);
+    // market-open request is still serialized behind the held orderbook lock
+    expect(openBuyFinished).toBe(false);
+
+    releaseOpen();
+    const openBuyRes = await openBuyPromise;
+    expect(openBuyRes.status).toBe(200);
+    expect(openBuyFinished).toBe(true);
+    expect(getActiveOrderbookLockCount()).toBe(0);
+  });
+
+  it("enforces canonical lock order, batched maker updates, and atomic rollback on /buy and /sell orderbook persistence failures", async () => {
+    // 1. Seed Bob with 20 pairs and place two small resting asks at 50 (same qty=4) to exercise batched updateMakerOrderStatuses
+    await api("/split", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 20 },
+    });
+    const ask1 = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 4, price: 50, type: "Yes" },
+    });
+    const ask2 = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 4, price: 50, type: "Yes" },
+    });
+    expect(ask1.status).toBe(200);
+    expect(ask2.status).toBe(200);
+    expect(ask2.json.orderbook).toEqual({
+      marketId: "market-open",
+      resolution: null,
+      totalQty: 20,
+      yes: {
+        bids: [],
+        asks: [{ price: 50, qty: 8, orderCount: 2 }],
+        bestBid: null,
+        bestAsk: 50,
+      },
+      no: { bids: [], asks: [], bestBid: null, bestAsk: null },
+    });
+
+    // 2. Fault-injection on POST /buy: CAS conflict (updateMany returns { count: 0 }) -> 409 and 100% rollback
+    const snapshotBeforeBuyFail = cloneState(dbState);
+    nextMarketUpdateManyOverride = () => ({ count: 0 });
+    const buyCasFail = await api("/buy", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 10, price: 60, type: "Yes" },
+    });
+    expect(buyCasFail.status).toBe(409);
+    expect(dbState.users[0]?.tradeTokenBalance).toBe(
+      snapshotBeforeBuyFail.users[0]?.tradeTokenBalance,
+    );
+    expect(dbState.users[0]?.bonusBalance).toBe(
+      snapshotBeforeBuyFail.users[0]?.bonusBalance,
+    );
+    expect(dbState.users[1]?.tradeTokenBalance).toBe(
+      snapshotBeforeBuyFail.users[1]?.tradeTokenBalance,
+    );
+    expect(dbState.positions).toEqual(snapshotBeforeBuyFail.positions);
+    expect(dbState.orders).toEqual(snapshotBeforeBuyFail.orders);
+    expect(dbState.markets[0]?.yesOrderbook).toEqual(
+      snapshotBeforeBuyFail.markets[0]?.yesOrderbook,
+    );
+
+    // 3. Fault-injection on POST /buy: simulated DB error thrown by market.updateMany -> 500 and 100% rollback
+    nextMarketUpdateManyOverride = () => {
+      throw new Error("Simulated orderbook write failure");
+    };
+    const buyThrowFail = await api("/buy", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 10, price: 60, type: "Yes" },
+    });
+    expect(buyThrowFail.status).toBe(500);
+    expect(dbState.users[0]?.tradeTokenBalance).toBe(
+      snapshotBeforeBuyFail.users[0]?.tradeTokenBalance,
+    );
+    expect(dbState.users[0]?.bonusBalance).toBe(
+      snapshotBeforeBuyFail.users[0]?.bonusBalance,
+    );
+    expect(dbState.positions).toEqual(snapshotBeforeBuyFail.positions);
+    expect(dbState.orders).toEqual(snapshotBeforeBuyFail.orders);
+    expect(dbState.markets[0]?.yesOrderbook).toEqual(
+      snapshotBeforeBuyFail.markets[0]?.yesOrderbook,
+    );
+
+    // 4. Successful /buy fills both resting asks (batched updateMakerOrderStatuses) and rests 2 @ 60; verify lock order & additive orderbook
+    rawQueries = [];
+    const buyOk = await api("/buy", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 10, price: 60, type: "Yes" },
+    });
+    expect(buyOk.status).toBe(200);
+    expect(buyOk.json.filledQty).toBe(8);
+    expect(buyOk.json.remainingQty).toBe(2);
+    expect(lastTransactionOptions).toEqual({ maxWait: 10_000, timeout: 15_000 });
+
+    const askOrder1 = dbState.orders.find(
+      (o) => o.id === (ask1.json.orderHistory as MockOrder).id,
+    );
+    const askOrder2 = dbState.orders.find(
+      (o) => o.id === (ask2.json.orderHistory as MockOrder).id,
+    );
+    expect(askOrder1).toMatchObject({ status: "Filled", filledQty: 4 });
+    expect(askOrder2).toMatchObject({ status: "Filled", filledQty: 4 });
+
+    const marketLockIdx = rawQueries.findIndex(
+      (q) =>
+        q.includes("pg_advisory_xact_lock") &&
+        q.includes('"Market"') &&
+        q.includes("FOR UPDATE"),
+    );
+    const userLockIdx = rawQueries.findIndex(
+      (q) => q.includes('"User"') && q.includes("FOR UPDATE"),
+    );
+    const positionLockIdx = rawQueries.findIndex(
+      (q) => q.includes('"Position"') && q.includes("FOR UPDATE"),
+    );
+    expect(marketLockIdx).toBeGreaterThanOrEqual(0);
+    expect(userLockIdx).toBeGreaterThan(marketLockIdx);
+    expect(positionLockIdx).toBeGreaterThan(userLockIdx);
+
+    const bookAfterBuy = await api("/markets/market-open/orderbook");
+    expect(buyOk.json.orderbook).toEqual(bookAfterBuy.json);
+
+    // 5. Fault-injection on POST /sell: Bob sells 5 @ 60 (crosses Alice's resting 2 @ 60 bid + rests 3 @ 60 ask).
+    //    CAS count=0 and thrown error must roll back Bob's Position.qty & tokens, Alice's position/bid/orders, and orderbook 100%.
+    const snapshotBeforeSellFail = cloneState(dbState);
+    nextMarketUpdateManyOverride = () => ({ count: 0 });
+    const sellCasFail = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 5, price: 60, type: "Yes" },
+    });
+    expect(sellCasFail.status).toBe(409);
+    expect(dbState.users).toEqual(snapshotBeforeSellFail.users);
+    expect(dbState.positions).toEqual(snapshotBeforeSellFail.positions);
+    expect(dbState.orders).toEqual(snapshotBeforeSellFail.orders);
+    expect(dbState.markets[0]?.yesOrderbook).toEqual(
+      snapshotBeforeSellFail.markets[0]?.yesOrderbook,
+    );
+
+    nextMarketUpdateManyOverride = () => {
+      throw new Error("Simulated sell orderbook error");
+    };
+    const sellThrowFail = await api("/sell", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 5, price: 60, type: "Yes" },
+    });
+    expect(sellThrowFail.status).toBe(500);
+    expect(dbState.users).toEqual(snapshotBeforeSellFail.users);
+    expect(dbState.positions).toEqual(snapshotBeforeSellFail.positions);
+    expect(dbState.orders).toEqual(snapshotBeforeSellFail.orders);
+    expect(dbState.markets[0]?.yesOrderbook).toEqual(
+      snapshotBeforeSellFail.markets[0]?.yesOrderbook,
+    );
+
+    // 6. Verify additive orderbook on /cancel, /split, /merge and transient retry on Postgres 40P01
+    const cancelBuyBid = await api("/cancel", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: {
+        marketId: "market-open",
+        orderId: (buyOk.json.orderHistory as MockOrder).id,
+      },
+    });
+    expect(cancelBuyBid.status).toBe(200);
+    expect(cancelBuyBid.json.orderbook).toEqual(
+      (await api("/markets/market-open/orderbook")).json,
+    );
+
+    // Transient 40P01 deadlock error triggers bounded retry and succeeds cleanly
+    nextMarketUpdateManyOverride = () => {
+      throw Object.assign(new Error("deadlock detected"), { code: "40P01" });
+    };
+    const retryBuyOk = await api("/buy", {
+      method: "POST",
+      token: "Bearer token-alice",
+      body: { marketId: "market-open", amount: 3, price: 40, type: "Yes" },
+    });
+    expect(retryBuyOk.status).toBe(200);
+    expect(retryBuyOk.json.orderbook).toEqual(
+      (await api("/markets/market-open/orderbook")).json,
+    );
+
+    const splitRes = await api("/split", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 4 },
+    });
+    expect(splitRes.status).toBe(200);
+    expect(splitRes.json.orderbook).toEqual(
+      (await api("/markets/market-open/orderbook")).json,
+    );
+
+    const mergeRes = await api("/merge", {
+      method: "POST",
+      token: "Bearer token-bob",
+      body: { marketId: "market-open", amount: 4 },
+    });
+    expect(mergeRes.status).toBe(200);
+    expect(mergeRes.json.orderbook).toEqual(
+      (await api("/markets/market-open/orderbook")).json,
+    );
+
+    // 7. Concurrent same-market /buy and /sell burst preserves exact share conservation under per-market lock
+    const [bBurst1, bBurst2, sBurst1] = await Promise.all([
+      api("/buy", {
+        method: "POST",
+        token: "Bearer token-alice",
+        body: { marketId: "market-open", amount: 3, price: 60, type: "Yes" },
+      }),
+      api("/buy", {
+        method: "POST",
+        token: "Bearer token-admin",
+        body: { marketId: "market-open", amount: 4, price: 62, type: "Yes" },
+      }),
+      api("/sell", {
+        method: "POST",
+        token: "Bearer token-bob",
+        body: { marketId: "market-open", amount: 5, price: 60, type: "Yes" },
+      }),
+    ]);
+    expect([bBurst1.status, bBurst2.status, sBurst1.status]).toEqual([
+      200, 200, 200,
+    ]);
+    const yesPosSum = dbState.positions
+      .filter((p) => p.marketId === "market-open" && p.type === "Yes")
+      .reduce((sum, p) => sum + p.qty, 0);
+    const restingYesAsks = (
+      (dbState.markets[0]?.yesOrderbook.asks as Array<{ qty: number }>) ?? []
+    ).reduce((sum, a) => sum + a.qty, 0);
+    expect(yesPosSum + restingYesAsks).toBe(dbState.markets[0]!.totalQty);
+
+    expect(isTransientTransactionError({ code: "40P01" })).toBe(true);
+    expect(isTransientTransactionError({ originalCode: "40001" })).toBe(true);
+    expect(
+      isTransientTransactionError({ cause: { code: "P2034" } }),
+    ).toBe(true);
+    expect(isTransientTransactionError(new Error("Constraint violation"))).toBe(
+      false,
+    );
+    expect(getActiveOrderbookLockCount()).toBe(0);
   });
 });

@@ -2,6 +2,7 @@ import { describe, expect, it } from "bun:test";
 import { PositionType } from "db";
 import {
   allocateBuyBonus,
+  assertOrderbookMatchApplied,
   matchBuyOrder,
   matchSellOrder,
   parseOrderbook,
@@ -316,5 +317,75 @@ describe("CLOB orderbook engine", () => {
     expect(partialSell.filledBasisUsed).toBe(0);
     expect(partialSell.restingAskBonusCost).toBe(500);
     expect(partialSell.nextBook.asks[0]?.bonusCost).toBe(500);
+  });
+
+  it("summarizes large unsorted orderbooks accurately in a single pass and validates match application", () => {
+    const bids: Array<Record<string, unknown>> = [];
+    const asks: Array<Record<string, unknown>> = [];
+    for (let i = 0; i < 2000; i += 1) {
+      const bidPrice = 1 + (i % 45);
+      const askPrice = 55 + (i % 45);
+      bids.push({
+        id: `b-${i}`,
+        userId: `u-${i}`,
+        price: bidPrice,
+        qty: (i % 5) + 1,
+        originalQty: 10,
+        createdAt: `2026-01-01T00:00:${String(i % 60).padStart(2, "0")}Z`,
+      });
+      asks.push({
+        id: `a-${i}`,
+        userId: `u-${i}`,
+        price: askPrice,
+        qty: (i % 4) + 1,
+        originalQty: 10,
+        createdAt: `2026-01-01T00:00:${String((59 - i) % 60).padStart(2, "0")}Z`,
+      });
+    }
+    // Include invalid entries that must be ignored
+    bids.push({ id: "bad", userId: "u-bad", price: 0, qty: 1, originalQty: 1, createdAt: "2026-01-01T00:00:00Z" });
+    asks.push({ id: "bad-2", userId: "u-bad", price: 100, qty: 1, originalQty: 1, createdAt: "2026-01-01T00:00:00Z" });
+
+    const summary = summarizeOrderbook({ bids, asks });
+    expect(summary.bestBid).toBe(45);
+    expect(summary.bestAsk).toBe(55);
+    expect(summary.bids).toHaveLength(45);
+    expect(summary.asks).toHaveLength(45);
+    expect(summary.bids[0]?.price).toBe(45);
+    expect(summary.bids[44]?.price).toBe(1);
+    expect(summary.asks[0]?.price).toBe(55);
+    expect(summary.asks[44]?.price).toBe(99);
+    expect(JSON.stringify(summary)).not.toContain("u-");
+
+    // Invariant check passes on valid match and throws on tampered nextBook
+    const validMatch = matchBuyOrder(
+      parseOrderbook({
+        bids: [],
+        asks: [
+          { id: "a1", userId: "seller", price: 50, qty: 5, originalQty: 5, createdAt: "2026-01-01T00:00:00Z" },
+        ],
+      }),
+      { id: "buy-1", userId: "buyer", price: 60, qty: 8, originalQty: 8, createdAt: "2026-01-01T00:00:01Z" },
+    );
+    expect(() =>
+      assertOrderbookMatchApplied({
+        side: "bid",
+        orderId: "buy-1",
+        nextBook: validMatch.nextBook,
+        fills: validMatch.fills,
+        remainingQty: validMatch.remainingQty,
+      }),
+    ).not.toThrow();
+
+    validMatch.nextBook.bids = [];
+    expect(() =>
+      assertOrderbookMatchApplied({
+        side: "bid",
+        orderId: "buy-1",
+        nextBook: validMatch.nextBook,
+        fills: validMatch.fills,
+        remainingQty: validMatch.remainingQty,
+      }),
+    ).toThrow("Orderbook invariant failed");
   });
 });

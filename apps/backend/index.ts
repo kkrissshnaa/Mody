@@ -28,17 +28,22 @@ import {
   addShares,
   createPredictionMarket,
   creditLockedUser,
-  creditTradeTokens,
-  debitTradeTokens,
-  deductShares,
+  debitLockedUser,
+  deductLockedShares,
+  formatMarketOrderbook,
   formatMarketSummary,
   formatUserBalance,
   lockMarket,
   lockOpenMarket,
   lockUser,
   lockUserMarketPositions,
+  lockUsers,
+  lockUsersMarketPositions,
+  marketSummaryToOrderbook,
+  persistMarketOrderbookCas,
   reconcileMarketBonusBasis,
   resolvePredictionMarket,
+  runMarketTransaction,
   USER_BALANCE_SELECT,
   type BookBonusSide,
   type TxClient,
@@ -46,6 +51,7 @@ import {
 import { middleware } from "./middleware";
 import {
   allocateBuyBonus,
+  assertOrderbookMatchApplied,
   COLLATERAL_PER_SHARE_PAIR,
   matchBuyOrder,
   matchSellOrder,
@@ -53,8 +59,8 @@ import {
   proportionalBonusSlice,
   removeOrderFromBooks,
   SelfTradeError,
-  summarizeOrderbook,
   type MatchFill,
+  type SideOrderbook,
 } from "./orderbook";
 import {
   HttpError,
@@ -160,18 +166,86 @@ function requireAdmin(req: Request) {
 }
 
 async function updateMakerOrderStatuses(tx: TxClient, fills: MatchFill[]) {
-  for (const fill of fills) {
-    await tx.orderHistory.updateMany({
-      where: { id: fill.makerOrderId },
-      data: {
-        filledQty: { increment: fill.qty },
-        status:
-          fill.makerRemainingQty === 0
-            ? OrderStatus.Filled
-            : OrderStatus.Partial,
-      },
-    });
+  if (fills.length === 0) {
+    return;
   }
+
+  const batches = new Map<
+    string,
+    { status: OrderStatus; qty: number; ids: string[] }
+  >();
+
+  for (const fill of fills) {
+    const status =
+      fill.makerRemainingQty === 0 ? OrderStatus.Filled : OrderStatus.Partial;
+    const key = `${status}:${fill.qty}`;
+    const existing = batches.get(key);
+    if (existing) {
+      existing.ids.push(fill.makerOrderId);
+    } else {
+      batches.set(key, { status, qty: fill.qty, ids: [fill.makerOrderId] });
+    }
+  }
+
+  await Promise.all(
+    Array.from(batches.values()).map((batch) =>
+      tx.orderHistory.updateMany({
+        where: { id: { in: batch.ids } },
+        data: {
+          filledQty: { increment: batch.qty },
+          status: batch.status,
+        },
+      }),
+    ),
+  );
+}
+
+function buildOrderbookMutation(params: {
+  positionType: PositionType;
+  nextBook: SideOrderbook;
+  oppositeSide: BookBonusSide;
+  currentYesRaw: unknown;
+  currentNoRaw: unknown;
+}): {
+  updateData: Prisma.MarketUpdateManyMutationInput;
+  nextYesRaw: unknown;
+  nextNoRaw: unknown;
+} {
+  const nextYesRaw =
+    params.positionType === PositionType.Yes
+      ? params.nextBook
+      : params.oppositeSide.bookChanged
+        ? params.oppositeSide.book
+        : params.currentYesRaw;
+  const nextNoRaw =
+    params.positionType === PositionType.No
+      ? params.nextBook
+      : params.oppositeSide.bookChanged
+        ? params.oppositeSide.book
+        : params.currentNoRaw;
+
+  const updateData: Prisma.MarketUpdateManyMutationInput =
+    params.positionType === PositionType.Yes
+      ? {
+          yesOrderbook: params.nextBook as unknown as Prisma.InputJsonValue,
+          ...(params.oppositeSide.bookChanged
+            ? {
+                noOrderbook:
+                  params.oppositeSide.book as unknown as Prisma.InputJsonValue,
+              }
+            : {}),
+        }
+      : {
+          noOrderbook: params.nextBook as unknown as Prisma.InputJsonValue,
+          ...(params.oppositeSide.bookChanged
+            ? {
+                yesOrderbook:
+                  params.oppositeSide.book as unknown as Prisma.InputJsonValue,
+              }
+            : {}),
+        };
+
+  return { updateData, nextYesRaw, nextNoRaw };
 }
 
 function resolveOrderStatus(filledQty: number, remainingQty: number): OrderStatus {
@@ -405,13 +479,7 @@ apiRouter.get("/markets/:id/orderbook", async (req, res) => {
       throw new HttpError(404, "Market not found");
     }
 
-    res.json({
-      marketId: market.id,
-      resolution: market.resolution,
-      totalQty: market.totalQty,
-      yes: summarizeOrderbook(market.yesOrderbook),
-      no: summarizeOrderbook(market.noOrderbook),
-    });
+    res.json(formatMarketOrderbook(market));
   } catch (error) {
     handleRouteError(res, error, "GET /markets/:id/orderbook");
   }
@@ -597,7 +665,7 @@ apiRouter.post("/wallet/send/confirm", middleware, async (req, res) => {
     const { transferId } = parseWalletTransferConfirmPayload(req.body);
 
     const result = await prisma.$transaction(async (tx) => {
-      await lockUser(tx, userId);
+      const current = await lockUser(tx, userId);
 
       const transfer = await tx.walletTransfer.findFirst({
         where: {
@@ -618,6 +686,7 @@ apiRouter.post("/wallet/send/confirm", middleware, async (req, res) => {
         );
       }
 
+      let updatedTransfer = transfer;
       if (transfer.status === TransferStatus.Pending) {
         await tx.walletTransfer.updateMany({
           where: {
@@ -631,19 +700,14 @@ apiRouter.post("/wallet/send/confirm", middleware, async (req, res) => {
             reason: null,
           },
         });
+        updatedTransfer = await tx.walletTransfer.findUniqueOrThrow({
+          where: { id: transferId },
+        });
       }
-
-      const [updatedTransfer, updatedUser] = await Promise.all([
-        tx.walletTransfer.findUniqueOrThrow({ where: { id: transferId } }),
-        tx.user.findUniqueOrThrow({
-          where: { id: userId },
-          select: USER_BALANCE_SELECT,
-        }),
-      ]);
 
       return {
         transfer: updatedTransfer,
-        updatedUser: formatUserBalance(updatedUser),
+        updatedUser: formatUserBalance(current),
       };
     });
 
@@ -700,18 +764,15 @@ apiRouter.post("/wallet/send/refund", middleware, async (req, res) => {
       });
 
       let refunded = false;
+      let updatedUser = current;
       if (updated.count === 1) {
-        await creditLockedUser(tx, current, transfer.amount, 0);
+        updatedUser = await creditLockedUser(tx, current, transfer.amount, 0);
         refunded = true;
       }
 
-      const [updatedTransfer, updatedUser] = await Promise.all([
-        tx.walletTransfer.findUniqueOrThrow({ where: { id: transferId } }),
-        tx.user.findUniqueOrThrow({
-          where: { id: userId },
-          select: USER_BALANCE_SELECT,
-        }),
-      ]);
+      const updatedTransfer = await tx.walletTransfer.findUniqueOrThrow({
+        where: { id: transferId },
+      });
 
       return {
         refunded,
@@ -773,21 +834,10 @@ apiRouter.post("/buy", middleware, async (req, res) => {
       parseOrderPayload(req.body, false);
 
     const orderId = crypto.randomUUID();
-    const createdAt = new Date().toISOString();
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await runMarketTransaction(prisma, marketId, async (tx) => {
       const market = await lockOpenMarket(tx, marketId);
-
-      const preCheckUser = await tx.user.findUnique({
-        where: { id: userId },
-        select: USER_BALANCE_SELECT,
-      });
-      if (!preCheckUser || preCheckUser.tradeTokenBalance < totalCost) {
-        throw new HttpError(
-          400,
-          "Insufficient trade token balance; add USDT from your wallet first",
-        );
-      }
+      const createdAt = new Date().toISOString();
 
       const rawBook =
         positionType === PositionType.Yes
@@ -817,18 +867,12 @@ apiRouter.post("/buy", middleware, async (req, res) => {
         });
       }
 
-      // Lock all involved users in sorted ID order to prevent AB-BA deadlocks across markets.
+      // Canonical lock order: Market (locked above) -> Users (sorted) -> Positions (sorted).
       const sortedUserIds = Array.from(
         new Set([userId, ...makerCredits.keys()]),
       ).sort();
-      const lockedUsers = new Map<
-        string,
-        Awaited<ReturnType<typeof lockUser>>
-      >();
-      for (const uid of sortedUserIds) {
-        lockedUsers.set(uid, await lockUser(tx, uid));
-        await lockUserMarketPositions(tx, uid, marketId);
-      }
+      const lockedUsers = await lockUsers(tx, sortedUserIds);
+      await lockUsersMarketPositions(tx, sortedUserIds, marketId);
 
       const taker = lockedUsers.get(userId)!;
       if (taker.tradeTokenBalance < totalCost) {
@@ -849,20 +893,6 @@ apiRouter.post("/buy", middleware, async (req, res) => {
 
       const netTokenDebit = totalCost - matchResult.refund;
       const netBonusDebit = bonusUsed - bonusRefund;
-
-      if (netTokenDebit > 0 || netBonusDebit > 0) {
-        await tx.user.update({
-          where: { id: userId },
-          data: {
-            ...(netTokenDebit > 0
-              ? { tradeTokenBalance: { decrement: netTokenDebit } }
-              : {}),
-            ...(netBonusDebit > 0
-              ? { bonusBalance: { decrement: netBonusDebit } }
-              : {}),
-          },
-        });
-      }
 
       if (matchResult.remainingQty > 0 && restingBonusEscrowed > 0) {
         for (const bid of matchResult.nextBook.bids) {
@@ -885,9 +915,9 @@ apiRouter.post("/buy", middleware, async (req, res) => {
         bookChanged: false,
       };
 
+      const makerBonusRecovered = new Map<string, number>();
       for (const makerId of Array.from(makerCredits.keys()).sort()) {
         const credit = makerCredits.get(makerId)!;
-        const maker = lockedUsers.get(makerId)!;
         const { bonusRecovered } = await reconcileMarketBonusBasis(tx, {
           userId: makerId,
           marketId,
@@ -895,7 +925,58 @@ apiRouter.post("/buy", middleware, async (req, res) => {
           basisUsed: credit.bonusBasis,
           targetSides: [oppositeSide],
         });
-        await creditLockedUser(tx, maker, credit.proceeds, bonusRecovered);
+        makerBonusRecovered.set(makerId, bonusRecovered);
+      }
+
+      assertOrderbookMatchApplied({
+        side: "bid",
+        orderId,
+        nextBook: matchResult.nextBook,
+        fills: matchResult.fills,
+        remainingQty: matchResult.remainingQty,
+      });
+
+      const { updateData, nextYesRaw, nextNoRaw } = buildOrderbookMutation({
+        positionType,
+        nextBook: matchResult.nextBook,
+        oppositeSide,
+        currentYesRaw: market.yesOrderbook,
+        currentNoRaw: market.noOrderbook,
+      });
+
+      // Persist orderbook with CAS BEFORE deducting buyer tokens so deduction can never commit without orderbook update.
+      await persistMarketOrderbookCas(tx, {
+        marketId,
+        expectedResolution: null,
+        expectedUpdatedAt: market.updatedAt,
+        data: updateData,
+      });
+
+      const updatedUser =
+        netTokenDebit > 0 || netBonusDebit > 0
+          ? await tx.user.update({
+              where: { id: userId },
+              data: {
+                ...(netTokenDebit > 0
+                  ? { tradeTokenBalance: { decrement: netTokenDebit } }
+                  : {}),
+                ...(netBonusDebit > 0
+                  ? { bonusBalance: { decrement: netBonusDebit } }
+                  : {}),
+              },
+              select: USER_BALANCE_SELECT,
+            })
+          : taker;
+
+      for (const makerId of Array.from(makerCredits.keys()).sort()) {
+        const credit = makerCredits.get(makerId)!;
+        const maker = lockedUsers.get(makerId)!;
+        await creditLockedUser(
+          tx,
+          maker,
+          credit.proceeds,
+          makerBonusRecovered.get(makerId) ?? 0,
+        );
       }
 
       await updateMakerOrderStatuses(tx, matchResult.fills);
@@ -916,32 +997,6 @@ apiRouter.post("/buy", middleware, async (req, res) => {
               },
             });
 
-      await tx.market.update({
-        where: { id: marketId },
-        data:
-          positionType === PositionType.Yes
-            ? {
-                yesOrderbook:
-                  matchResult.nextBook as unknown as Prisma.InputJsonValue,
-                ...(oppositeSide.bookChanged
-                  ? {
-                      noOrderbook:
-                        oppositeSide.book as unknown as Prisma.InputJsonValue,
-                    }
-                  : {}),
-              }
-            : {
-                noOrderbook:
-                  matchResult.nextBook as unknown as Prisma.InputJsonValue,
-                ...(oppositeSide.bookChanged
-                  ? {
-                      yesOrderbook:
-                        oppositeSide.book as unknown as Prisma.InputJsonValue,
-                    }
-                  : {}),
-              },
-      });
-
       const status = resolveOrderStatus(
         matchResult.filledQty,
         matchResult.remainingQty,
@@ -961,11 +1016,6 @@ apiRouter.post("/buy", middleware, async (req, res) => {
         },
       });
 
-      const updatedUser = await tx.user.findUniqueOrThrow({
-        where: { id: userId },
-        select: USER_BALANCE_SELECT,
-      });
-
       return {
         status,
         orderHistory,
@@ -980,6 +1030,13 @@ apiRouter.post("/buy", middleware, async (req, res) => {
         refund: matchResult.refund,
         position,
         updatedUser: formatUserBalance(updatedUser),
+        orderbook: formatMarketOrderbook({
+          id: market.id,
+          resolution: market.resolution,
+          totalQty: market.totalQty,
+          yesOrderbook: nextYesRaw,
+          noOrderbook: nextNoRaw,
+        }),
       };
     });
 
@@ -1004,11 +1061,45 @@ apiRouter.post("/sell", middleware, async (req, res) => {
     );
 
     const orderId = crypto.randomUUID();
-    const createdAt = new Date().toISOString();
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await runMarketTransaction(prisma, marketId, async (tx) => {
       const market = await lockOpenMarket(tx, marketId);
-      await lockUserMarketPositions(tx, userId, marketId);
+      const createdAt = new Date().toISOString();
+
+      const rawBook =
+        positionType === PositionType.Yes
+          ? market.yesOrderbook
+          : market.noOrderbook;
+      const currentBook = parseOrderbook(rawBook);
+
+      const matchResult = matchSellOrder(currentBook, {
+        id: orderId,
+        userId,
+        price,
+        qty: amount,
+        originalQty: amount,
+        createdAt,
+      });
+
+      const buyerShares = new Map<
+        string,
+        { qty: number; bonusCost: number }
+      >();
+      for (const fill of matchResult.fills) {
+        const current = buyerShares.get(fill.makerUserId);
+        buyerShares.set(fill.makerUserId, {
+          qty: (current?.qty ?? 0) + fill.qty,
+          bonusCost:
+            (current?.bonusCost ?? 0) + (fill.makerBonusUsed ?? 0),
+        });
+      }
+
+      // Canonical lock order: Market (locked above) -> Users (sorted) -> Positions (sorted).
+      const sortedUserIds = Array.from(
+        new Set([userId, ...buyerShares.keys()]),
+      ).sort();
+      const lockedUsers = await lockUsers(tx, sortedUserIds);
+      await lockUsersMarketPositions(tx, sortedUserIds, marketId);
 
       const existingPosition = await tx.position.findUnique({
         where: {
@@ -1024,21 +1115,71 @@ apiRouter.post("/sell", middleware, async (req, res) => {
         amount,
         existingPosition.qty,
       );
+      const filledBasisUsed =
+        sellBasisUsed > 0
+          ? proportionalBonusSlice(
+              sellBasisUsed,
+              matchResult.filledQty,
+              amount,
+            )
+          : 0;
+      const restingAskBonusCost = sellBasisUsed - filledBasisUsed;
 
-      const rawBook =
-        positionType === PositionType.Yes
-          ? market.yesOrderbook
-          : market.noOrderbook;
-      const currentBook = parseOrderbook(rawBook);
+      if (matchResult.remainingQty > 0 && sellBasisUsed > 0) {
+        for (const ask of matchResult.nextBook.asks) {
+          if (ask.id === orderId) {
+            ask.bonusCost = restingAskBonusCost;
+            break;
+          }
+        }
+      }
 
-      const matchResult = matchSellOrder(currentBook, {
-        id: orderId,
-        userId,
-        price,
-        qty: amount,
-        originalQty: amount,
-        createdAt,
-        ...(sellBasisUsed > 0 ? { bonusCost: sellBasisUsed } : {}),
+      const oppositeType =
+        positionType === PositionType.Yes ? PositionType.No : PositionType.Yes;
+      const oppositeSide: BookBonusSide = {
+        type: oppositeType,
+        book: parseOrderbook(
+          positionType === PositionType.Yes
+            ? market.noOrderbook
+            : market.yesOrderbook,
+        ),
+        bookChanged: false,
+      };
+
+      let bonusRecovered = 0;
+      if (matchResult.proceeds > 0 || filledBasisUsed > 0) {
+        const reconciled = await reconcileMarketBonusBasis(tx, {
+          userId,
+          marketId,
+          proceeds: matchResult.proceeds,
+          basisUsed: filledBasisUsed,
+          targetSides: [oppositeSide],
+        });
+        bonusRecovered = reconciled.bonusRecovered;
+      }
+
+      assertOrderbookMatchApplied({
+        side: "ask",
+        orderId,
+        nextBook: matchResult.nextBook,
+        fills: matchResult.fills,
+        remainingQty: matchResult.remainingQty,
+      });
+
+      const { updateData, nextYesRaw, nextNoRaw } = buildOrderbookMutation({
+        positionType,
+        nextBook: matchResult.nextBook,
+        oppositeSide,
+        currentYesRaw: market.yesOrderbook,
+        currentNoRaw: market.noOrderbook,
+      });
+
+      // Persist orderbook with CAS BEFORE deducting seller shares so deduction can never commit without orderbook update.
+      await persistMarketOrderbookCas(tx, {
+        marketId,
+        expectedResolution: null,
+        expectedUpdatedAt: market.updatedAt,
+        data: updateData,
       });
 
       const updatedPosition = await tx.position.update({
@@ -1051,18 +1192,6 @@ apiRouter.post("/sell", middleware, async (req, res) => {
         },
       });
 
-      const buyerShares = new Map<
-        string,
-        { qty: number; bonusCost: number }
-      >();
-      for (const fill of matchResult.fills) {
-        const current = buyerShares.get(fill.makerUserId);
-        buyerShares.set(fill.makerUserId, {
-          qty: (current?.qty ?? 0) + fill.qty,
-          bonusCost:
-            (current?.bonusCost ?? 0) + (fill.makerBonusUsed ?? 0),
-        });
-      }
       for (const buyerId of Array.from(buyerShares.keys()).sort()) {
         const allocation = buyerShares.get(buyerId)!;
         await addShares(
@@ -1077,59 +1206,16 @@ apiRouter.post("/sell", middleware, async (req, res) => {
 
       await updateMakerOrderStatuses(tx, matchResult.fills);
 
-      const oppositeType =
-        positionType === PositionType.Yes ? PositionType.No : PositionType.Yes;
-      const oppositeSide: BookBonusSide = {
-        type: oppositeType,
-        book: parseOrderbook(
-          positionType === PositionType.Yes
-            ? market.noOrderbook
-            : market.yesOrderbook,
-        ),
-        bookChanged: false,
-      };
-
-      if (matchResult.proceeds > 0 || matchResult.filledBasisUsed > 0) {
-        const { bonusRecovered } = await reconcileMarketBonusBasis(tx, {
-          userId,
-          marketId,
-          proceeds: matchResult.proceeds,
-          basisUsed: matchResult.filledBasisUsed,
-          targetSides: [oppositeSide],
-        });
-        await creditTradeTokens(
-          tx,
-          userId,
-          matchResult.proceeds,
-          bonusRecovered,
-        );
-      }
-
-      await tx.market.update({
-        where: { id: marketId },
-        data:
-          positionType === PositionType.Yes
-            ? {
-                yesOrderbook:
-                  matchResult.nextBook as unknown as Prisma.InputJsonValue,
-                ...(oppositeSide.bookChanged
-                  ? {
-                      noOrderbook:
-                        oppositeSide.book as unknown as Prisma.InputJsonValue,
-                    }
-                  : {}),
-              }
-            : {
-                noOrderbook:
-                  matchResult.nextBook as unknown as Prisma.InputJsonValue,
-                ...(oppositeSide.bookChanged
-                  ? {
-                      yesOrderbook:
-                        oppositeSide.book as unknown as Prisma.InputJsonValue,
-                    }
-                  : {}),
-              },
-      });
+      const seller = lockedUsers.get(userId)!;
+      const updatedUser =
+        matchResult.proceeds > 0 || bonusRecovered > 0
+          ? await creditLockedUser(
+              tx,
+              seller,
+              matchResult.proceeds,
+              bonusRecovered,
+            )
+          : seller;
 
       const status = resolveOrderStatus(
         matchResult.filledQty,
@@ -1150,11 +1236,6 @@ apiRouter.post("/sell", middleware, async (req, res) => {
         },
       });
 
-      const updatedUser = await tx.user.findUniqueOrThrow({
-        where: { id: userId },
-        select: USER_BALANCE_SELECT,
-      });
-
       return {
         status,
         orderHistory,
@@ -1168,6 +1249,13 @@ apiRouter.post("/sell", middleware, async (req, res) => {
         proceeds: matchResult.proceeds,
         updatedPosition,
         updatedUser: formatUserBalance(updatedUser),
+        orderbook: formatMarketOrderbook({
+          id: market.id,
+          resolution: market.resolution,
+          totalQty: market.totalQty,
+          yesOrderbook: nextYesRaw,
+          noOrderbook: nextNoRaw,
+        }),
       };
     });
 
@@ -1188,9 +1276,16 @@ apiRouter.post("/split", middleware, async (req, res) => {
   try {
     const { marketId, amount, collateral } = parseSplitOrMergePayload(req.body);
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await runMarketTransaction(prisma, marketId, async (tx) => {
       await lockOpenMarket(tx, marketId);
-      const { bonusUsed } = await debitTradeTokens(tx, userId, collateral);
+      const lockedUser = await lockUser(tx, userId);
+      await lockUserMarketPositions(tx, userId, marketId);
+
+      const { bonusUsed, updatedUser } = await debitLockedUser(
+        tx,
+        lockedUser,
+        collateral,
+      );
 
       const yesBonusCost = Math.ceil(bonusUsed / 2);
       const noBonusCost = Math.floor(bonusUsed / 2);
@@ -1230,16 +1325,14 @@ apiRouter.post("/split", middleware, async (req, res) => {
         },
       });
 
-      const updatedUser = await tx.user.findUniqueOrThrow({
-        where: { id: userId },
-        select: USER_BALANCE_SELECT,
-      });
+      const formattedMarket = formatMarketSummary(market);
 
       return {
         updatedUser: formatUserBalance(updatedUser),
         yesPosition,
         noPosition,
-        market: formatMarketSummary(market),
+        market: formattedMarket,
+        orderbook: marketSummaryToOrderbook(formattedMarket),
         orderHistory,
       };
     });
@@ -1261,11 +1354,13 @@ apiRouter.post("/merge", middleware, async (req, res) => {
   try {
     const { marketId, amount, collateral } = parseSplitOrMergePayload(req.body);
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await runMarketTransaction(prisma, marketId, async (tx) => {
       const openMarket = await lockOpenMarket(tx, marketId);
+      const lockedUser = await lockUser(tx, userId);
+      await lockUserMarketPositions(tx, userId, marketId);
 
       const { position: yesPosition, bonusBasisUsed: yesBasisUsed } =
-        await deductShares(
+        await deductLockedShares(
           tx,
           userId,
           marketId,
@@ -1274,7 +1369,7 @@ apiRouter.post("/merge", middleware, async (req, res) => {
           "Insufficient Yes shares to merge",
         );
       const { position: noPosition, bonusBasisUsed: noBasisUsed } =
-        await deductShares(
+        await deductLockedShares(
           tx,
           userId,
           marketId,
@@ -1283,20 +1378,11 @@ apiRouter.post("/merge", middleware, async (req, res) => {
           "Insufficient No shares to merge",
         );
 
-      const marketUpdated = await tx.market.updateMany({
-        where: {
-          id: marketId,
-          totalQty: { gte: amount },
-        },
-        data: {
-          totalQty: { decrement: amount },
-        },
-      });
-
-      if (marketUpdated.count === 0) {
+      if (openMarket.totalQty < amount) {
         throw new HttpError(400, "Market liquidity invariant exceeded");
       }
 
+      const nextTotalQty = openMarket.totalQty - amount;
       const yesSide: BookBonusSide = {
         type: PositionType.Yes,
         book: parseOrderbook(openMarket.yesOrderbook),
@@ -1324,31 +1410,41 @@ apiRouter.post("/merge", middleware, async (req, res) => {
         noPosition.bonusCost = updatedBonusCostByType.No;
       }
 
-      if (yesSide.bookChanged || noSide.bookChanged) {
-        await tx.market.update({
-          where: { id: marketId },
-          data: {
-            ...(yesSide.bookChanged
-              ? {
-                  yesOrderbook:
-                    yesSide.book as unknown as Prisma.InputJsonValue,
-                }
-              : {}),
-            ...(noSide.bookChanged
-              ? {
-                  noOrderbook:
-                    noSide.book as unknown as Prisma.InputJsonValue,
-                }
-              : {}),
-          },
-        });
-      }
+      const nextYesOrderbook = yesSide.bookChanged
+        ? yesSide.book
+        : openMarket.yesOrderbook;
+      const nextNoOrderbook = noSide.bookChanged
+        ? noSide.book
+        : openMarket.noOrderbook;
 
-      await creditTradeTokens(tx, userId, collateral, bonusRecovered);
-
-      const market = await tx.market.findUniqueOrThrow({
-        where: { id: marketId },
+      await persistMarketOrderbookCas(tx, {
+        marketId,
+        expectedResolution: null,
+        expectedUpdatedAt: openMarket.updatedAt,
+        expectedTotalQtyGte: amount,
+        data: {
+          totalQty: { decrement: amount },
+          ...(yesSide.bookChanged
+            ? {
+                yesOrderbook:
+                  yesSide.book as unknown as Prisma.InputJsonValue,
+              }
+            : {}),
+          ...(noSide.bookChanged
+            ? {
+                noOrderbook:
+                  noSide.book as unknown as Prisma.InputJsonValue,
+              }
+            : {}),
+        },
       });
+
+      const updatedUser = await creditLockedUser(
+        tx,
+        lockedUser,
+        collateral,
+        bonusRecovered,
+      );
 
       const orderHistory = await tx.orderHistory.create({
         data: {
@@ -1363,16 +1459,20 @@ apiRouter.post("/merge", middleware, async (req, res) => {
         },
       });
 
-      const updatedUser = await tx.user.findUniqueOrThrow({
-        where: { id: userId },
-        select: USER_BALANCE_SELECT,
+      const formattedMarket = formatMarketSummary({
+        ...openMarket,
+        totalQty: nextTotalQty,
+        yesOrderbook: nextYesOrderbook,
+        noOrderbook: nextNoOrderbook,
+        updatedAt: new Date(),
       });
 
       return {
         updatedUser: formatUserBalance(updatedUser),
         yesPosition,
         noPosition,
-        market: formatMarketSummary(market),
+        market: formattedMarket,
+        orderbook: marketSummaryToOrderbook(formattedMarket),
         orderHistory,
       };
     });
@@ -1394,7 +1494,7 @@ apiRouter.post("/cancel", middleware, async (req, res) => {
   try {
     const { marketId, orderId } = parseCancelPayload(req.body);
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await runMarketTransaction(prisma, marketId, async (tx) => {
       const market = await lockMarket(tx, marketId);
       const yesBook = parseOrderbook(market.yesOrderbook);
       const noBook = parseOrderbook(market.noOrderbook);
@@ -1408,8 +1508,15 @@ apiRouter.post("/cancel", middleware, async (req, res) => {
         throw new HttpError(403, "You do not own this order");
       }
 
-      await tx.market.update({
-        where: { id: marketId },
+      const lockedUser = await lockUser(tx, userId);
+      if (located.side === "ask") {
+        await lockUserMarketPositions(tx, userId, marketId);
+      }
+
+      await persistMarketOrderbookCas(tx, {
+        marketId,
+        expectedResolution: market.resolution,
+        expectedUpdatedAt: market.updatedAt,
         data: {
           yesOrderbook: located.nextYesBook as unknown as Prisma.InputJsonValue,
           noOrderbook: located.nextNoBook as unknown as Prisma.InputJsonValue,
@@ -1418,6 +1525,7 @@ apiRouter.post("/cancel", middleware, async (req, res) => {
 
       let refundedTokens = 0;
       let restoredShares = 0;
+      let updatedUser = lockedUser;
 
       if (located.side === "bid") {
         refundedTokens = located.entry.qty * located.entry.price;
@@ -1425,7 +1533,12 @@ apiRouter.post("/cancel", middleware, async (req, res) => {
           refundedTokens,
           Math.max(0, located.entry.bonusEscrowed ?? 0),
         );
-        await creditTradeTokens(tx, userId, refundedTokens, refundedBonus);
+        updatedUser = await creditLockedUser(
+          tx,
+          lockedUser,
+          refundedTokens,
+          refundedBonus,
+        );
       } else {
         restoredShares = located.entry.qty;
         const restoredBonusCost = Math.max(0, located.entry.bonusCost ?? 0);
@@ -1444,11 +1557,6 @@ apiRouter.post("/cancel", middleware, async (req, res) => {
         data: { status: OrderStatus.Cancelled },
       });
 
-      const updatedUser = await tx.user.findUniqueOrThrow({
-        where: { id: userId },
-        select: USER_BALANCE_SELECT,
-      });
-
       return {
         cancelledOrderId: orderId,
         positionType: located.positionType,
@@ -1456,6 +1564,13 @@ apiRouter.post("/cancel", middleware, async (req, res) => {
         refundedTokens,
         restoredShares,
         updatedUser: formatUserBalance(updatedUser),
+        orderbook: formatMarketOrderbook({
+          id: market.id,
+          resolution: market.resolution,
+          totalQty: market.totalQty,
+          yesOrderbook: located.nextYesBook,
+          noOrderbook: located.nextNoBook,
+        }),
       };
     });
 
@@ -1476,12 +1591,14 @@ apiRouter.post("/redeem", middleware, async (req, res) => {
   try {
     const { marketId } = parseRedeemPayload(req.body);
 
-    const result = await prisma.$transaction(async (tx) => {
+    const result = await runMarketTransaction(prisma, marketId, async (tx) => {
       const market = await lockMarket(tx, marketId);
       if (market.resolution === null) {
         throw new HttpError(400, "Market is not resolved yet");
       }
 
+      // Canonical lock order: Market -> User -> Positions.
+      const lockedUser = await lockUser(tx, userId);
       await lockUserMarketPositions(tx, userId, marketId);
 
       const losingType =
@@ -1543,12 +1660,12 @@ apiRouter.post("/redeem", middleware, async (req, res) => {
         });
       }
 
-      await creditTradeTokens(tx, userId, payout, bonusRecovered);
-
-      const updatedUser = await tx.user.findUniqueOrThrow({
-        where: { id: userId },
-        select: USER_BALANCE_SELECT,
-      });
+      const updatedUser = await creditLockedUser(
+        tx,
+        lockedUser,
+        payout,
+        bonusRecovered,
+      );
 
       return {
         marketId,

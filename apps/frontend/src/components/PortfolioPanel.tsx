@@ -1,6 +1,7 @@
 import {
   type CSSProperties,
   type FormEvent,
+  memo,
   useEffect,
   useMemo,
   useRef,
@@ -58,6 +59,7 @@ interface UserWindowProps {
   orderbook: MarketOrderbookResponse | null;
   orderbookLoading: boolean;
   redeemingMarketId: string | null;
+  lockedMarkets?: ReadonlyMap<string, string>;
   historyRefreshKey: number;
   disconnecting: boolean;
   initialWalletTab?: WalletTransferTab;
@@ -94,6 +96,7 @@ const HISTORY_PAGE_SIZE = 25;
 const TRANSFERS_PAGE_SIZE = 20;
 const MAX_COMPACT_OB_LEVELS = 5;
 const MAX_USERNAME_LENGTH = 32;
+const EMPTY_LOCKED_MARKETS: ReadonlyMap<string, string> = new Map();
 
 const ORDER_TYPES: ReadonlyArray<OrderType> = ["Buy", "Sell", "Split", "Merge"];
 const ORDER_STATUSES: ReadonlyArray<OrderStatus> = [
@@ -156,21 +159,25 @@ interface CompactOutcomeBookProps {
   side: PositionType;
   book: OrderbookSummary;
   isResolved: boolean;
+  isLocked?: boolean;
 }
 
-function CompactOutcomeBook({
+const CompactOutcomeBook = memo(function CompactOutcomeBook({
   side,
   book,
   isResolved,
+  isLocked = false,
 }: CompactOutcomeBookProps) {
-  const { sortedBids, sortedAsks, maxQty, spread } = useMemo(() => {
+  const { bidCount, askCount, topBids, topAsks, maxQty, spread } = useMemo(() => {
     const bids = [...book.bids].sort((a, b) => b.price - a.price);
     const asks = [...book.asks].sort((a, b) => a.price - b.price);
+    const visibleBids = bids.slice(0, MAX_COMPACT_OB_LEVELS);
+    const visibleAsks = asks.slice(0, MAX_COMPACT_OB_LEVELS);
     let highestQty = 1;
-    for (const level of bids.slice(0, MAX_COMPACT_OB_LEVELS)) {
+    for (const level of visibleBids) {
       if (level.qty > highestQty) highestQty = level.qty;
     }
-    for (const level of asks.slice(0, MAX_COMPACT_OB_LEVELS)) {
+    for (const level of visibleAsks) {
       if (level.qty > highestQty) highestQty = level.qty;
     }
     const computedSpread =
@@ -178,18 +185,20 @@ function CompactOutcomeBook({
         ? book.bestAsk - book.bestBid
         : null;
     return {
-      sortedBids: bids,
-      sortedAsks: asks,
+      bidCount: bids.length,
+      askCount: asks.length,
+      topBids: visibleBids,
+      topAsks: visibleAsks,
       maxQty: highestQty,
       spread: computedSpread,
     };
   }, [book]);
 
-  const topBids = sortedBids.slice(0, MAX_COMPACT_OB_LEVELS);
-  const topAsks = sortedAsks.slice(0, MAX_COMPACT_OB_LEVELS);
-
   return (
-    <div className="pm-card pm-orderbook" style={{ minWidth: 0 }}>
+    <div
+      className={`pm-card pm-orderbook${isLocked ? " pm-orderbook--locked" : ""}`}
+      style={{ minWidth: 0 }}
+    >
       <div className="pm-ob-header" style={{ flexWrap: "wrap", gap: 6 }}>
         <div className="pm-row" style={{ gap: 6 }}>
           <span
@@ -231,10 +240,14 @@ function CompactOutcomeBook({
 
       <div className="pm-ob-spread">
         <span>
-          {isResolved ? "Settled" : `Top ${MAX_COMPACT_OB_LEVELS} levels`}
+          {isResolved
+            ? "Settled"
+            : isLocked
+              ? "Orderbook locked"
+              : `Top ${MAX_COMPACT_OB_LEVELS} levels`}
         </span>
         <span>
-          {sortedBids.length} bids · {sortedAsks.length} asks
+          {bidCount} bids · {askCount} asks
         </span>
       </div>
 
@@ -314,9 +327,9 @@ function CompactOutcomeBook({
       </div>
     </div>
   );
-}
+});
 
-export function UserWindow({
+export const UserWindow = memo(function UserWindow({
   isConnected,
   address,
   profile,
@@ -326,6 +339,7 @@ export function UserWindow({
   orderbook,
   orderbookLoading,
   redeemingMarketId,
+  lockedMarkets = EMPTY_LOCKED_MARKETS,
   historyRefreshKey,
   disconnecting,
   initialWalletTab = "add",
@@ -392,11 +406,11 @@ export function UserWindow({
     });
 
   const requestKey = isConnected
-    ? `${profile?.id ?? "auth"}:${orderTypeFilter}:${statusFilter}:${offset}:${historyRefreshKey}:${localRefreshTick}`
+    ? `${orderTypeFilter}:${statusFilter}:${offset}:${historyRefreshKey}:${localRefreshTick}`
     : "";
 
   const transferRequestKey = isConnected
-    ? `${profile?.id ?? "auth"}:${transferDirectionFilter}:${transferOffset}:${historyRefreshKey}:${localRefreshTick}`
+    ? `${transferDirectionFilter}:${transferOffset}:${historyRefreshKey}:${localRefreshTick}`
     : "";
 
   useEffect(() => {
@@ -524,6 +538,36 @@ export function UserWindow({
     [markets],
   );
 
+  const selectedOrderbookMarket = useMemo(
+    () => markets.find((m) => m.id === selectedMarketId) ?? markets[0] ?? null,
+    [markets, selectedMarketId],
+  );
+
+  const activeOrderbookForMarket =
+    selectedOrderbookMarket &&
+    orderbook &&
+    orderbook.marketId === selectedOrderbookMarket.id
+      ? orderbook
+      : null;
+
+  const selectedResolution = selectedOrderbookMarket
+    ? (activeOrderbookForMarket?.resolution ??
+      selectedOrderbookMarket.resolution)
+    : null;
+  const isSelectedResolved = selectedResolution !== null;
+
+  const selectedWinningPosition = useMemo(() => {
+    if (!selectedOrderbookMarket || !isSelectedResolved) {
+      return undefined;
+    }
+    return positions.find(
+      (pos) =>
+        pos.marketId === selectedOrderbookMarket.id &&
+        pos.type === selectedResolution &&
+        pos.qty > 0,
+    );
+  }, [isSelectedResolved, positions, selectedOrderbookMarket, selectedResolution]);
+
   const resolvedAddress = profile?.address ?? address;
   const savedUsername = profile?.username?.trim() || null;
   const accountHeading = savedUsername
@@ -591,41 +635,20 @@ export function UserWindow({
   const transfers = transfersState.transfers;
   const transfersError = transfersState.error;
 
-  const selectedOrderbookMarket =
-    markets.find((m) => m.id === selectedMarketId) ?? markets[0] ?? null;
-
-  const activeOrderbookForMarket =
-    selectedOrderbookMarket &&
-    orderbook &&
-    orderbook.marketId === selectedOrderbookMarket.id
-      ? orderbook
-      : null;
-
   const yesBook = selectedOrderbookMarket
     ? (activeOrderbookForMarket?.yes ?? selectedOrderbookMarket.yesOrderbook)
     : null;
   const noBook = selectedOrderbookMarket
     ? (activeOrderbookForMarket?.no ?? selectedOrderbookMarket.noOrderbook)
     : null;
-  const selectedResolution = selectedOrderbookMarket
-    ? (activeOrderbookForMarket?.resolution ??
-      selectedOrderbookMarket.resolution)
-    : null;
   const selectedTotalQty = selectedOrderbookMarket
     ? (activeOrderbookForMarket?.totalQty ?? selectedOrderbookMarket.totalQty)
     : 0;
-  const isSelectedResolved = selectedResolution !== null;
-
-  const selectedWinningPosition =
-    selectedOrderbookMarket && isSelectedResolved
-      ? positions.find(
-          (pos) =>
-            pos.marketId === selectedOrderbookMarket.id &&
-            pos.type === selectedResolution &&
-            pos.qty > 0,
-        )
-      : undefined;
   const selectedWinningQty = selectedWinningPosition?.qty ?? 0;
+  const selectedLockReason = selectedOrderbookMarket
+    ? (lockedMarkets.get(selectedOrderbookMarket.id) ?? null)
+    : null;
+  const isSelectedLocked = selectedLockReason !== null;
 
   const handleCopyAddress = async () => {
     if (!resolvedAddress) {
@@ -720,6 +743,9 @@ export function UserWindow({
   };
 
   const handleCancel = async (order: OrderHistoryItem) => {
+    if (lockedMarkets.has(order.marketId) || cancellingOrderId !== null) {
+      return;
+    }
     setCancellingOrderId(order.id);
     try {
       await onCancelOrder({
@@ -981,6 +1007,7 @@ export function UserWindow({
                       const maxValueCents =
                         pos.qty * COLLATERAL_PER_SHARE_PAIR;
                       const isRedeeming = redeemingMarketId === pos.marketId;
+                      const isPosLocked = lockedMarkets.has(pos.marketId);
 
                       return (
                         <tr key={pos.id}>
@@ -1050,12 +1077,14 @@ export function UserWindow({
                               <button
                                 type="button"
                                 className="pm-btn pm-btn--yes pm-btn--xs"
-                                disabled={isRedeeming}
+                                disabled={isRedeeming || isPosLocked}
                                 onClick={() => void handleRedeem(pos.marketId)}
                               >
                                 {isRedeeming
                                   ? "Redeeming…"
-                                  : `Redeem ${formatCents(maxValueCents)}`}
+                                  : isPosLocked
+                                    ? "Locked"
+                                    : `Redeem ${formatCents(maxValueCents)}`}
                               </button>
                             ) : !isResolved ? (
                               <button
@@ -1098,6 +1127,14 @@ export function UserWindow({
                       Resolved · {selectedResolution} Won
                     </span>
                   ))}
+                {isSelectedLocked && (
+                  <span
+                    className="pm-badge pm-badge--locked"
+                    title={selectedLockReason ?? "Orderbook locked"}
+                  >
+                    Orderbook Locked
+                  </span>
+                )}
               </div>
 
               <div className="pm-row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -1116,9 +1153,17 @@ export function UserWindow({
                   type="button"
                   className="pm-btn pm-btn--secondary pm-btn--sm"
                   onClick={() => void onRefreshOrderbook()}
-                  disabled={orderbookLoading || !selectedOrderbookMarket}
+                  disabled={
+                    orderbookLoading ||
+                    !selectedOrderbookMarket ||
+                    isSelectedLocked
+                  }
                 >
-                  {orderbookLoading ? "Syncing…" : "Refresh"}
+                  {isSelectedLocked
+                    ? "Locked…"
+                    : orderbookLoading
+                      ? "Syncing…"
+                      : "Refresh"}
                 </button>
 
                 {selectedOrderbookMarket && (
@@ -1155,7 +1200,8 @@ export function UserWindow({
                         type="button"
                         className="pm-btn pm-btn--yes pm-btn--xs"
                         disabled={
-                          redeemingMarketId === selectedOrderbookMarket.id
+                          redeemingMarketId === selectedOrderbookMarket.id ||
+                          isSelectedLocked
                         }
                         onClick={() =>
                           void handleRedeem(selectedOrderbookMarket.id)
@@ -1163,9 +1209,11 @@ export function UserWindow({
                       >
                         {redeemingMarketId === selectedOrderbookMarket.id
                           ? "Redeeming…"
-                          : `Redeem ${formatCents(
-                              selectedWinningQty * COLLATERAL_PER_SHARE_PAIR,
-                            )}`}
+                          : isSelectedLocked
+                            ? "Locked…"
+                            : `Redeem ${formatCents(
+                                selectedWinningQty * COLLATERAL_PER_SHARE_PAIR,
+                              )}`}
                       </button>
                     )}
                   </div>
@@ -1176,11 +1224,13 @@ export function UserWindow({
                     side="Yes"
                     book={yesBook}
                     isResolved={isSelectedResolved}
+                    isLocked={isSelectedLocked}
                   />
                   <CompactOutcomeBook
                     side="No"
                     book={noBook}
                     isResolved={isSelectedResolved}
+                    isLocked={isSelectedLocked}
                   />
                 </div>
               </div>
@@ -1271,6 +1321,7 @@ export function UserWindow({
                       const canCancel =
                         order.status === "Open" || order.status === "Partial";
                       const isCancelling = cancellingOrderId === order.id;
+                      const isOrderLocked = lockedMarkets.has(order.marketId);
 
                       return (
                         <tr key={order.id}>
@@ -1334,10 +1385,14 @@ export function UserWindow({
                               <button
                                 type="button"
                                 className="pm-btn pm-btn--danger pm-btn--xs"
-                                disabled={isCancelling}
+                                disabled={isCancelling || isOrderLocked}
                                 onClick={() => void handleCancel(order)}
                               >
-                                {isCancelling ? "Cancelling…" : "Cancel"}
+                                {isCancelling
+                                  ? "Cancelling…"
+                                  : isOrderLocked
+                                    ? "Locked"
+                                    : "Cancel"}
                               </button>
                             ) : (
                               <span className="text-xs text-muted">—</span>
@@ -1595,4 +1650,4 @@ export function UserWindow({
       </div>
     </section>
   );
-}
+});

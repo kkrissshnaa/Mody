@@ -221,6 +221,7 @@ export interface BuyOrderResponse {
   refund: number;
   position: Position | null;
   updatedUser: UserProfile;
+  orderbook?: MarketOrderbookResponse;
 }
 
 export type BuyResponse = BuyOrderResponse;
@@ -234,6 +235,7 @@ export interface SellOrderResponse {
   proceeds: number;
   updatedPosition: Position;
   updatedUser: UserProfile;
+  orderbook?: MarketOrderbookResponse;
 }
 
 export type SellResponse = SellOrderResponse;
@@ -249,6 +251,7 @@ export interface SplitMergeResponse {
   noPosition: Position;
   market: Market;
   orderHistory: OrderHistoryItem;
+  orderbook?: MarketOrderbookResponse;
 }
 
 export type SplitResponse = SplitMergeResponse;
@@ -266,6 +269,7 @@ export interface CancelOrderResponse {
   refundedTokens: number;
   restoredShares: number;
   updatedUser: UserProfile;
+  orderbook?: MarketOrderbookResponse;
 }
 
 export type CancelResponse = CancelOrderResponse;
