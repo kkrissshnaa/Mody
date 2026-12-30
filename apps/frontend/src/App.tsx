@@ -42,7 +42,6 @@ import {
   formatAddress,
   formatCents,
   formatShares,
-  formatTokens,
 } from "./lib/format";
 import { MarketOrderbookLockRegistry } from "./lib/orderbookLock";
 import {
@@ -171,9 +170,6 @@ function App() {
   const [activeView, setActiveView] = useState<AppView>("markets");
   const [apiOnline, setApiOnline] = useState<boolean | null>(null);
   const [feedback, setFeedback] = useState<FeedbackBanner | null>(null);
-  const [dismissedBonusUserId, setDismissedBonusUserId] = useState<
-    string | null
-  >(null);
 
   const [connecting, setConnecting] = useState(false);
   const [disconnecting, setDisconnecting] = useState(false);
@@ -311,10 +307,6 @@ function App() {
     ): Promise<{ blocked: true } | { blocked: false; result: T }> => {
       const acquisition = lockRegistry.tryAcquire(marketId, reason);
       if (!acquisition) {
-        setFeedback({
-          kind: "info",
-          text: "Orderbook for this market is currently locked while another order finishes.",
-        });
         return { blocked: true };
       }
 
@@ -759,7 +751,6 @@ function App() {
       setProfile(null);
       setPositions([]);
       setSelectedMarketOrders([]);
-      setDismissedBonusUserId(null);
       setActiveView("markets");
     } finally {
       setDisconnecting(false);
@@ -1035,7 +1026,7 @@ function App() {
     (payload: BuyOrderPayload): Promise<boolean> =>
       executeMarketMutation(
         payload.marketId,
-        "Locking orderbook & executing buy order…",
+        "buy",
         async (token) => {
           const res = await buyOrder(token, payload);
           setProfile(res.updatedUser);
@@ -1068,7 +1059,7 @@ function App() {
     (payload: SellOrderPayload): Promise<boolean> =>
       executeMarketMutation(
         payload.marketId,
-        "Locking orderbook & executing sell order…",
+        "sell",
         async (token) => {
           const res = await sellOrder(token, payload);
           setProfile(res.updatedUser);
@@ -1100,12 +1091,7 @@ function App() {
       kind: "split" | "merge",
       payload: SplitMergePayload,
     ): Promise<boolean> => {
-      const lockReason =
-        kind === "split"
-          ? "Locking market & splitting share pairs…"
-          : "Locking market & merging share pairs…";
-
-      return executeMarketMutation(payload.marketId, lockReason, async (token) => {
+      return executeMarketMutation(payload.marketId, kind, async (token) => {
         const res =
           kind === "split"
             ? await splitShares(token, payload)
@@ -1161,7 +1147,7 @@ function App() {
     async (payload: CancelOrderPayload): Promise<void> => {
       await executeMarketMutation(
         payload.marketId,
-        "Locking orderbook & cancelling order…",
+        "cancel",
         async (token) => {
           const res = await cancelOrder(token, payload);
           setProfile(res.updatedUser);
@@ -1213,7 +1199,7 @@ function App() {
     async (marketId: string): Promise<void> => {
       await executeMarketMutation(
         marketId,
-        "Locking market & redeeming winning shares…",
+        "redeem",
         async (token) => {
           setRedeemingMarketId(marketId);
           try {
@@ -1357,20 +1343,12 @@ function App() {
     orderbookSyncing ||
     (Boolean(selectedMarketId) && activeOrderbook === null);
 
-  const selectedMarketLockReason = selectedMarket
-    ? (lockedMarkets.get(selectedMarket.id) ?? null)
-    : null;
-  const isSelectedMarketLocked = selectedMarketLockReason !== null;
+  const isSelectedMarketLocked = selectedMarket
+    ? lockedMarkets.has(selectedMarket.id)
+    : false;
 
   const displayAddress =
     effectiveProfile?.address ?? getFallbackWalletAddress(claims);
-
-  const showBonusWelcomeBanner = Boolean(
-    isConnected &&
-      effectiveProfile &&
-      effectiveProfile.bonusBalance > 0 &&
-      dismissedBonusUserId !== effectiveProfile.id,
-  );
 
   return (
     <div className="pm-app">
@@ -1396,54 +1374,6 @@ function App() {
               </span>
             </div>
           )}
-
-          {activeView === "markets" &&
-            showBonusWelcomeBanner &&
-            effectiveProfile && (
-              <div
-                className="pm-welcome-banner"
-                role="region"
-                aria-label="Welcome bonus notice"
-              >
-                <div
-                  className="pm-stack-sm"
-                  style={{ gap: 4, flex: "1 1 360px" }}
-                >
-                  <div className="pm-row" style={{ gap: 8, flexWrap: "wrap" }}>
-                    <span className="pm-badge pm-badge--yes">
-                      Welcome Bonus
-                    </span>
-                    <strong className="text-sm text-ink">
-                      {effectiveProfile.bonusBalance >= 10000
-                        ? "100 Bonus Trading Tokens ($100.00) Ready for Betting"
-                        : `${formatTokens(effectiveProfile.bonusBalance)} Bonus Trading Tokens (${formatCents(effectiveProfile.bonusBalance)}) Active`}
-                    </strong>
-                  </div>
-                  <p className="text-xs text-secondary">
-                    {effectiveProfile.bonusBalance >= 10000
-                      ? "You have 100 bonus trading tokens ($100.00) for betting on open markets. Bonus tokens stay for betting, and any profits you win (plus any added USDT) can be sent to your wallet as USDT anytime."
-                      : `Your remaining ${formatTokens(effectiveProfile.bonusBalance)} bonus trading tokens (from your $100.00 welcome bonus) are ready for betting. Any profits you win and any added USDT can be sent to your wallet as USDT anytime.`}
-                  </p>
-                </div>
-                <div className="pm-row" style={{ gap: 8 }}>
-                  <button
-                    type="button"
-                    className="pm-btn pm-btn--secondary pm-btn--sm"
-                    onClick={() => handleOpenUserWallet({ tab: "add" })}
-                  >
-                    Add / Send USDT
-                  </button>
-                  <button
-                    type="button"
-                    className="pm-btn pm-btn--ghost pm-btn--xs"
-                    aria-label="Dismiss welcome banner"
-                    onClick={() => setDismissedBonusUserId(effectiveProfile.id)}
-                  >
-                    Dismiss
-                  </button>
-                </div>
-              </div>
-            )}
 
           {feedback && (
             <div
@@ -1497,7 +1427,6 @@ function App() {
                       redeemingMarketId === selectedMarket?.id
                     }
                     isOrderbookLocked={isSelectedMarketLocked}
-                    orderbookLockReason={selectedMarketLockReason}
                     onSelectPrice={handleSelectOrderbookPrice}
                     onRedeem={handleRedeemShares}
                     onRefresh={handleRefreshOrderbookClick}
@@ -1519,7 +1448,6 @@ function App() {
                     bonusBalance={effectiveProfile?.bonusBalance ?? null}
                     isConnected={isConnected}
                     isOrderbookLocked={isSelectedMarketLocked}
-                    orderbookLockReason={selectedMarketLockReason}
                     tab={tradeTab}
                     side={tradeSide}
                     amountInput={tradeAmountInput}

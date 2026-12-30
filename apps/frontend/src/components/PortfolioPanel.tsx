@@ -159,14 +159,12 @@ interface CompactOutcomeBookProps {
   side: PositionType;
   book: OrderbookSummary;
   isResolved: boolean;
-  isLocked?: boolean;
 }
 
 const CompactOutcomeBook = memo(function CompactOutcomeBook({
   side,
   book,
   isResolved,
-  isLocked = false,
 }: CompactOutcomeBookProps) {
   const { bidCount, askCount, topBids, topAsks, maxQty, spread } = useMemo(() => {
     const bids = [...book.bids].sort((a, b) => b.price - a.price);
@@ -195,10 +193,7 @@ const CompactOutcomeBook = memo(function CompactOutcomeBook({
   }, [book]);
 
   return (
-    <div
-      className={`pm-card pm-orderbook${isLocked ? " pm-orderbook--locked" : ""}`}
-      style={{ minWidth: 0 }}
-    >
+    <div className="pm-card pm-orderbook" style={{ minWidth: 0 }}>
       <div className="pm-ob-header" style={{ flexWrap: "wrap", gap: 6 }}>
         <div className="pm-row" style={{ gap: 6 }}>
           <span
@@ -240,11 +235,7 @@ const CompactOutcomeBook = memo(function CompactOutcomeBook({
 
       <div className="pm-ob-spread">
         <span>
-          {isResolved
-            ? "Settled"
-            : isLocked
-              ? "Orderbook locked"
-              : `Top ${MAX_COMPACT_OB_LEVELS} levels`}
+          {isResolved ? "Settled" : `Top ${MAX_COMPACT_OB_LEVELS} levels`}
         </span>
         <span>
           {bidCount} bids · {askCount} asks
@@ -645,10 +636,9 @@ export const UserWindow = memo(function UserWindow({
     ? (activeOrderbookForMarket?.totalQty ?? selectedOrderbookMarket.totalQty)
     : 0;
   const selectedWinningQty = selectedWinningPosition?.qty ?? 0;
-  const selectedLockReason = selectedOrderbookMarket
-    ? (lockedMarkets.get(selectedOrderbookMarket.id) ?? null)
-    : null;
-  const isSelectedLocked = selectedLockReason !== null;
+  const isSelectedLocked = selectedOrderbookMarket
+    ? lockedMarkets.has(selectedOrderbookMarket.id)
+    : false;
 
   const handleCopyAddress = async () => {
     if (!resolvedAddress) {
@@ -1082,9 +1072,7 @@ export const UserWindow = memo(function UserWindow({
                               >
                                 {isRedeeming
                                   ? "Redeeming…"
-                                  : isPosLocked
-                                    ? "Locked"
-                                    : `Redeem ${formatCents(maxValueCents)}`}
+                                  : `Redeem ${formatCents(maxValueCents)}`}
                               </button>
                             ) : !isResolved ? (
                               <button
@@ -1127,14 +1115,6 @@ export const UserWindow = memo(function UserWindow({
                       Resolved · {selectedResolution} Won
                     </span>
                   ))}
-                {isSelectedLocked && (
-                  <span
-                    className="pm-badge pm-badge--locked"
-                    title={selectedLockReason ?? "Orderbook locked"}
-                  >
-                    Orderbook Locked
-                  </span>
-                )}
               </div>
 
               <div className="pm-row" style={{ gap: 8, flexWrap: "wrap" }}>
@@ -1159,11 +1139,7 @@ export const UserWindow = memo(function UserWindow({
                     isSelectedLocked
                   }
                 >
-                  {isSelectedLocked
-                    ? "Locked…"
-                    : orderbookLoading
-                      ? "Syncing…"
-                      : "Refresh"}
+                  {orderbookLoading ? "Syncing…" : "Refresh"}
                 </button>
 
                 {selectedOrderbookMarket && (
@@ -1209,11 +1185,9 @@ export const UserWindow = memo(function UserWindow({
                       >
                         {redeemingMarketId === selectedOrderbookMarket.id
                           ? "Redeeming…"
-                          : isSelectedLocked
-                            ? "Locked…"
-                            : `Redeem ${formatCents(
-                                selectedWinningQty * COLLATERAL_PER_SHARE_PAIR,
-                              )}`}
+                          : `Redeem ${formatCents(
+                              selectedWinningQty * COLLATERAL_PER_SHARE_PAIR,
+                            )}`}
                       </button>
                     )}
                   </div>
@@ -1224,13 +1198,11 @@ export const UserWindow = memo(function UserWindow({
                     side="Yes"
                     book={yesBook}
                     isResolved={isSelectedResolved}
-                    isLocked={isSelectedLocked}
                   />
                   <CompactOutcomeBook
                     side="No"
                     book={noBook}
                     isResolved={isSelectedResolved}
-                    isLocked={isSelectedLocked}
                   />
                 </div>
               </div>
@@ -1388,11 +1360,7 @@ export const UserWindow = memo(function UserWindow({
                                 disabled={isCancelling || isOrderLocked}
                                 onClick={() => void handleCancel(order)}
                               >
-                                {isCancelling
-                                  ? "Cancelling…"
-                                  : isOrderLocked
-                                    ? "Locked"
-                                    : "Cancel"}
+                                {isCancelling ? "Cancelling…" : "Cancel"}
                               </button>
                             ) : (
                               <span className="text-xs text-muted">—</span>

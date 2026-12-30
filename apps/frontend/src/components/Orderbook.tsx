@@ -23,7 +23,6 @@ interface OrderbookProps {
   isConnected: boolean;
   redeeming: boolean;
   isOrderbookLocked?: boolean;
-  orderbookLockReason?: string | null;
   onSelectPrice: (selection: {
     side: PositionType;
     price: number;
@@ -77,9 +76,7 @@ const OutcomeBookCard = memo(function OutcomeBookCard({
   const rowsDisabled = isResolved || isLocked;
 
   return (
-    <div
-      className={`pm-card pm-orderbook${isLocked ? " pm-orderbook--locked" : ""}`}
-    >
+    <div className="pm-card pm-orderbook">
       <div className="pm-ob-header">
         <div className="pm-row">
           <span
@@ -90,9 +87,6 @@ const OutcomeBookCard = memo(function OutcomeBookCard({
             {side}
           </span>
           <h3 className="pm-card-title">{side} Orderbook</h3>
-          {isLocked && (
-            <span className="pm-badge pm-badge--locked">Locked</span>
-          )}
         </div>
 
         <div className="pm-row text-xs text-secondary tabular-nums">
@@ -123,9 +117,7 @@ const OutcomeBookCard = memo(function OutcomeBookCard({
         <span>
           {isResolved
             ? "Resting orders cancelled at market resolution"
-            : isLocked
-              ? "Orderbook locked during active mutation"
-              : "Click any price level to populate trade price"}
+            : "Click any price level to populate trade price"}
         </span>
         <span>
           {sortedBids.length} bids · {sortedAsks.length} asks
@@ -237,7 +229,6 @@ export const Orderbook = memo(function Orderbook({
   isConnected,
   redeeming,
   isOrderbookLocked = false,
-  orderbookLockReason = null,
   onSelectPrice,
   onRedeem,
   onRefresh,
@@ -306,14 +297,6 @@ export const Orderbook = memo(function Orderbook({
                   Resolved · {resolution} Won
                 </span>
               )}
-              {isOrderbookLocked && (
-                <span
-                  className="pm-badge pm-badge--locked"
-                  title={orderbookLockReason ?? "Orderbook locked during trade"}
-                >
-                  Orderbook Locked
-                </span>
-              )}
             </div>
             <div className="pm-row text-xs text-muted tabular-nums">
               <span>Minted Pairs: {formatShares(totalQty)}</span>
@@ -328,29 +311,11 @@ export const Orderbook = memo(function Orderbook({
             onClick={onRefresh}
             disabled={loading || isOrderbookLocked}
           >
-            {isOrderbookLocked
-              ? "Locked…"
-              : loading
-                ? "Syncing…"
-                : "Refresh Book"}
+            {loading ? "Syncing…" : "Refresh Book"}
           </button>
         </div>
 
         <div className="pm-card-body pm-stack-sm">
-          {isOrderbookLocked && (
-            <div
-              className="pm-alert pm-alert--lock text-xs"
-              role="status"
-              aria-live="polite"
-            >
-              <span>
-                <strong>Orderbook Locked:</strong>{" "}
-                {orderbookLockReason ??
-                  "Locking orderbook & executing trade atomically so concurrent requests cannot disturb this market."}
-              </span>
-            </div>
-          )}
-
           <p className="text-sm text-secondary">{market.description}</p>
 
           {market.resolutionDescription && (
@@ -402,11 +367,9 @@ export const Orderbook = memo(function Orderbook({
               >
                 {redeeming
                   ? "Redeeming…"
-                  : isOrderbookLocked
-                    ? "Locked…"
-                    : winningQty > 0
-                      ? `Redeem Winning Shares (${formatCents(claimablePayout)})`
-                      : "Redeem Winning Shares"}
+                  : winningQty > 0
+                    ? `Redeem Winning Shares (${formatCents(claimablePayout)})`
+                    : "Redeem Winning Shares"}
               </button>
             </div>
           )}
